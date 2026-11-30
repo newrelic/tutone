@@ -49,3 +49,10 @@ func TestCommand_ReturnsGenerateError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bogus_option")
 }
+
+func TestCommand_ReportFlag(t *testing.T) {
+	flag := Command.Flags().Lookup("report")
+
+	require.NotNil(t, flag)
+	assert.Equal(t, "", flag.DefValue)
+}

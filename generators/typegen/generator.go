@@ -3,6 +3,7 @@ package typegen
 import (
 	"fmt"
 	"os"
+	"slices"
 
 	log "github.com/sirupsen/logrus"
 
@@ -107,8 +108,9 @@ func (g *Generator) Execute(genConfig *config.GeneratorConfig, pkgConfig *config
 		// Only an explicit go_package_name overrides what the template writes.
 		GoPackageName: pkgConfig.GoPackageName,
 
+		TemplateOnly:        pkgConfig.TemplateOnly,
 		PreserveHandWritten: pkgConfig.GetPreserveHandWritten(),
-		KeepNames:           g.KeepExisting,
+		KeepNames:           append(slices.Clone(g.KeepExisting), pkgConfig.KeepNames...),
 		KeepRemovedFields:   pkgConfig.KeepRemovedFields,
 		SkippedFields:       g.SkippedFields,
 		NarrowedInterfaces:  g.NarrowedInterfaces,

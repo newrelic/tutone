@@ -5,8 +5,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // SetPackageName rewrites the name on the package clause of src to name. Only the
@@ -422,4 +424,1043 @@ func isNotMatchedReturn(stmt ast.Stmt) bool {
 	msg, ok := call.Args[0].(*ast.BasicLit)
 
 	return ok && msg.Kind == token.STRING && strings.Contains(msg.Value, "was not matched against all PossibleTypes")
+}
+
+// MethodRename is the names a query method of the client file should have, for a
+// template that writes the same names for every endpoint of one name ("Get" + the name
+// of the field), such as the endpoint under two query paths.
+type MethodRename struct {
+	// Response is the type of the response the method decodes into. It is the one thing
+	// of the method that the config names uniquely, so it finds the method's code.
+	Response string
+	// Method, ContextMethod and Const are the names the method, its WithContext variant
+	// and the constant with its query get.
+	Method        string
+	ContextMethod string
+	Const         string
+}
+
+// RenameQueryMethods renames the functions of each rename found in src: the one that
+// decodes into rename.Response and sends the query, the one that calls it with
+// context.Background(), and the constant that holds the query, which is the next
+// declaration of that name after the sending function. A name that is already right is
+// left alone. A rename whose response type src does not use is returned as unmatched.
+func RenameQueryMethods(src []byte, renames []MethodRename) ([]byte, []MethodRename, error) {
+	fset := token.NewFileSet()
+
+	f, err := parser.ParseFile(fset, "src.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		edits     []textEdit
+		unmatched []MethodRename
+	)
+
+	edit := func(id *ast.Ident, to string) {
+		if id != nil && to != "" && id.Name != to {
+			edits = append(edits, textEdit{fset.Position(id.Pos()).Offset, fset.Position(id.End()).Offset, to})
+		}
+	}
+
+	for _, r := range renames {
+		send := sendingFunc(f, r.Response)
+		if send == nil {
+			unmatched = append(unmatched, r)
+
+			continue
+		}
+
+		sendName := send.Name.Name
+
+		// The caller: the method that passes on to the sending one. A template writes it
+		// right before, and the same name for each endpoint of one name, so it is the
+		// nearest one above.
+		var (
+			caller  *ast.FuncDecl
+			callSel *ast.Ident
+		)
+
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn == send || fn.Recv == nil || fn.Body == nil || fn.End() > send.Pos() {
+				continue
+			}
+
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == sendName && calledWithBackground(call) {
+						caller, callSel = fn, sel.Sel
+					}
+				}
+
+				return true
+			})
+		}
+
+		// A template with no context variant has the one method, which is the method.
+		sendTo := r.ContextMethod
+		if caller != nil {
+			edit(caller.Name, r.Method)
+			edit(callSel, r.ContextMethod)
+		} else {
+			sendTo = r.Method
+		}
+
+		constName := queryConstOf(send)
+
+		edit(send.Name, sendTo)
+
+		if constName == "" || r.Const == "" {
+			continue
+		}
+
+		// Its uses in the sending function, and its declaration, the first one after it.
+		ast.Inspect(send.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == constName {
+				edit(id, r.Const)
+			}
+
+			return true
+		})
+
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST || gd.Pos() < send.End() {
+				continue
+			}
+
+			done := false
+
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok && len(vs.Names) == 1 && vs.Names[0].Name == constName {
+					edit(vs.Names[0], r.Const)
+
+					done = true
+				}
+			}
+
+			if done {
+				break
+			}
+		}
+	}
+
+	if len(edits) == 0 {
+		return src, unmatched, nil
+	}
+
+	return applyEdits(src, edits), unmatched, nil
+}
+
+// sendingFunc is the method of f whose body builds a value of the type response.
+func sendingFunc(f *ast.File, response string) *ast.FuncDecl {
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || fn.Body == nil {
+			continue
+		}
+
+		found := false
+
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.CompositeLit); ok {
+				if id, ok := lit.Type.(*ast.Ident); ok && id.Name == response {
+					found = true
+				}
+			}
+
+			return !found
+		})
+
+		if found {
+			return fn
+		}
+	}
+
+	return nil
+}
+
+// queryConstOf is the identifier passed to the call that sends the request, the argument
+// before `vars`.
+func queryConstOf(fn *ast.FuncDecl) string {
+	name := ""
+
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || name != "" {
+			return name == ""
+		}
+
+		for i := 1; i < len(call.Args); i++ {
+			if v, ok := call.Args[i].(*ast.Ident); ok && v.Name == "vars" {
+				if q, ok := call.Args[i-1].(*ast.Ident); ok {
+					name = q.Name
+				}
+			}
+		}
+
+		return true
+	})
+
+	return name
+}
+
+// calledWithBackground reports whether the first argument of call is context.Background().
+func calledWithBackground(call *ast.CallExpr) bool {
+	if len(call.Args) == 0 {
+		return false
+	}
+
+	arg, ok := call.Args[0].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+
+	sel, ok := arg.Fun.(*ast.SelectorExpr)
+
+	return ok && sel.Sel.Name == "Background"
+}
+
+// This file holds a small GraphQL executable-document parser and a structural
+// comparison of two documents. It exists for ReviewExisting, which has to tell a
+// hand-edited query from one the schema merely changed, and a text diff cannot: a
+// field added to a selection set changes the text of every query that selects it.
+//
+// The parser covers what operations written for a client use: operations, variable
+// definitions, selection sets, aliases, arguments, directives, inline fragments and
+// named fragments. Commas are whitespace, as in GraphQL. Schema definitions are not
+// executable documents and are rejected.
+
+// gqlDoc is a parsed executable document.
+type gqlDoc struct {
+	ops   []*gqlOperation
+	frags []*gqlFragmentDef
+}
+
+type gqlOperation struct {
+	kind       string // query, mutation or subscription
+	name       string
+	vars       []gqlVariable
+	directives []string
+	sel        []*gqlSelection
+}
+
+type gqlVariable struct {
+	name       string
+	typ        string
+	def        string
+	directives []string
+}
+
+type gqlFragmentDef struct {
+	name string
+	cond string
+	sel  []*gqlSelection
+}
+
+type gqlSelectionKind int
+
+const (
+	selField gqlSelectionKind = iota
+	selInline
+	selSpread
+)
+
+type gqlSelection struct {
+	kind  gqlSelectionKind
+	alias string
+	// name is the field name, the type condition of an inline fragment (possibly
+	// empty) or the name of the fragment a spread refers to.
+	name       string
+	args       []gqlArgument
+	directives []string
+	sel        []*gqlSelection
+}
+
+type gqlArgument struct {
+	name  string
+	value string
+}
+
+// parseGraphQL parses src as an executable document. It fails on anything else,
+// which includes text that is not GraphQL at all.
+func parseGraphQL(src string) (*gqlDoc, error) {
+	toks, err := lexGraphQL(src)
+	if err != nil {
+		return nil, err
+	}
+
+	p := &gqlParser{toks: toks}
+	doc := &gqlDoc{}
+
+	for !p.eof() {
+		switch {
+		case p.peekPunct("{"):
+			sel, err := p.selectionSet()
+			if err != nil {
+				return nil, err
+			}
+
+			doc.ops = append(doc.ops, &gqlOperation{kind: "query", sel: sel})
+		case p.peekName("query"), p.peekName("mutation"), p.peekName("subscription"):
+			op, err := p.operation()
+			if err != nil {
+				return nil, err
+			}
+
+			doc.ops = append(doc.ops, op)
+		case p.peekName("fragment"):
+			fd, err := p.fragmentDef()
+			if err != nil {
+				return nil, err
+			}
+
+			doc.frags = append(doc.frags, fd)
+		default:
+			return nil, fmt.Errorf("unexpected %q, expected an operation or a fragment", p.cur().text)
+		}
+	}
+
+	if len(doc.ops) == 0 {
+		return nil, fmt.Errorf("no operation")
+	}
+
+	return doc, nil
+}
+
+type gqlToken struct {
+	kind string // punct, name, number, string
+	text string
+}
+
+func lexGraphQL(src string) ([]gqlToken, error) {
+	var toks []gqlToken
+
+	rs := []rune(src)
+
+	for i := 0; i < len(rs); {
+		c := rs[i]
+
+		switch {
+		case unicode.IsSpace(c) || c == ',' || c == '\uFEFF':
+			i++
+		case c == '#':
+			for i < len(rs) && rs[i] != '\n' && rs[i] != '\r' {
+				i++
+			}
+		case c == '.':
+			if i+2 < len(rs) && rs[i+1] == '.' && rs[i+2] == '.' {
+				toks = append(toks, gqlToken{"punct", "..."})
+				i += 3
+
+				continue
+			}
+
+			return nil, fmt.Errorf("unexpected '.'")
+		case strings.ContainsRune("!$&()=:@[]{|}", c):
+			toks = append(toks, gqlToken{"punct", string(c)})
+			i++
+		case c == '_' || unicode.IsLetter(c):
+			j := i
+			for j < len(rs) && (rs[j] == '_' || unicode.IsLetter(rs[j]) || unicode.IsDigit(rs[j])) {
+				j++
+			}
+
+			toks = append(toks, gqlToken{"name", string(rs[i:j])})
+			i = j
+		case c == '-' || unicode.IsDigit(c):
+			j := i + 1
+			for j < len(rs) && (unicode.IsDigit(rs[j]) || strings.ContainsRune(".eE+-", rs[j])) {
+				j++
+			}
+
+			toks = append(toks, gqlToken{"number", string(rs[i:j])})
+			i = j
+		case c == '"':
+			if i+2 < len(rs) && rs[i+1] == '"' && rs[i+2] == '"' {
+				j := i + 3
+				for j+2 < len(rs) && !(rs[j] == '"' && rs[j+1] == '"' && rs[j+2] == '"' && rs[j-1] != '\\') {
+					j++
+				}
+
+				if j+2 >= len(rs) {
+					return nil, fmt.Errorf("unterminated block string")
+				}
+
+				toks = append(toks, gqlToken{"string", strings.TrimSpace(string(rs[i+3 : j]))})
+				i = j + 3
+
+				continue
+			}
+
+			j := i + 1
+			for j < len(rs) && rs[j] != '"' && rs[j] != '\n' {
+				if rs[j] == '\\' {
+					j++
+				}
+
+				j++
+			}
+
+			if j >= len(rs) || rs[j] != '"' {
+				return nil, fmt.Errorf("unterminated string")
+			}
+
+			toks = append(toks, gqlToken{"string", string(rs[i : j+1])})
+			i = j + 1
+		default:
+			return nil, fmt.Errorf("unexpected character %q", c)
+		}
+	}
+
+	return toks, nil
+}
+
+type gqlParser struct {
+	toks []gqlToken
+	pos  int
+}
+
+func (p *gqlParser) eof() bool { return p.pos >= len(p.toks) }
+
+func (p *gqlParser) cur() gqlToken {
+	if p.eof() {
+		return gqlToken{"eof", "end of document"}
+	}
+
+	return p.toks[p.pos]
+}
+
+func (p *gqlParser) peekPunct(s string) bool {
+	t := p.cur()
+
+	return t.kind == "punct" && t.text == s
+}
+
+func (p *gqlParser) peekName(s string) bool {
+	t := p.cur()
+
+	return t.kind == "name" && t.text == s
+}
+
+func (p *gqlParser) accept(s string) bool {
+	if p.peekPunct(s) {
+		p.pos++
+
+		return true
+	}
+
+	return false
+}
+
+func (p *gqlParser) expect(s string) error {
+	if !p.accept(s) {
+		return fmt.Errorf("expected %q, found %q", s, p.cur().text)
+	}
+
+	return nil
+}
+
+func (p *gqlParser) name() (string, error) {
+	t := p.cur()
+	if t.kind != "name" {
+		return "", fmt.Errorf("expected a name, found %q", t.text)
+	}
+
+	p.pos++
+
+	return t.text, nil
+}
+
+func (p *gqlParser) operation() (*gqlOperation, error) {
+	op := &gqlOperation{kind: p.cur().text}
+	p.pos++
+
+	if p.cur().kind == "name" {
+		op.name = p.cur().text
+		p.pos++
+	}
+
+	if p.accept("(") {
+		for !p.accept(")") {
+			if err := p.expect("$"); err != nil {
+				return nil, err
+			}
+
+			n, err := p.name()
+			if err != nil {
+				return nil, err
+			}
+
+			if err := p.expect(":"); err != nil {
+				return nil, err
+			}
+
+			typ, err := p.typeRef()
+			if err != nil {
+				return nil, err
+			}
+
+			v := gqlVariable{name: n, typ: typ}
+
+			if p.accept("=") {
+				if v.def, err = p.value(); err != nil {
+					return nil, err
+				}
+			}
+
+			if v.directives, err = p.directives(); err != nil {
+				return nil, err
+			}
+
+			op.vars = append(op.vars, v)
+		}
+	}
+
+	var err error
+
+	if op.directives, err = p.directives(); err != nil {
+		return nil, err
+	}
+
+	op.sel, err = p.selectionSet()
+
+	return op, err
+}
+
+func (p *gqlParser) fragmentDef() (*gqlFragmentDef, error) {
+	p.pos++ // fragment
+
+	n, err := p.name()
+	if err != nil {
+		return nil, err
+	}
+
+	if !p.peekName("on") {
+		return nil, fmt.Errorf("expected \"on\" after fragment %s", n)
+	}
+
+	p.pos++
+
+	cond, err := p.name()
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := p.directives(); err != nil {
+		return nil, err
+	}
+
+	sel, err := p.selectionSet()
+
+	return &gqlFragmentDef{name: n, cond: cond, sel: sel}, err
+}
+
+func (p *gqlParser) typeRef() (string, error) {
+	var s string
+
+	if p.accept("[") {
+		inner, err := p.typeRef()
+		if err != nil {
+			return "", err
+		}
+
+		if err := p.expect("]"); err != nil {
+			return "", err
+		}
+
+		s = "[" + inner + "]"
+	} else {
+		n, err := p.name()
+		if err != nil {
+			return "", err
+		}
+
+		s = n
+	}
+
+	if p.accept("!") {
+		s += "!"
+	}
+
+	return s, nil
+}
+
+func (p *gqlParser) directives() ([]string, error) {
+	var out []string
+
+	for p.accept("@") {
+		n, err := p.name()
+		if err != nil {
+			return nil, err
+		}
+
+		args, err := p.arguments()
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, "@"+n+formatArguments(args))
+	}
+
+	return out, nil
+}
+
+func (p *gqlParser) arguments() ([]gqlArgument, error) {
+	var args []gqlArgument
+
+	if !p.accept("(") {
+		return nil, nil
+	}
+
+	for !p.accept(")") {
+		n, err := p.name()
+		if err != nil {
+			return nil, err
+		}
+
+		if err := p.expect(":"); err != nil {
+			return nil, err
+		}
+
+		v, err := p.value()
+		if err != nil {
+			return nil, err
+		}
+
+		args = append(args, gqlArgument{n, v})
+	}
+
+	return args, nil
+}
+
+func formatArguments(args []gqlArgument) string {
+	if len(args) == 0 {
+		return ""
+	}
+
+	parts := make([]string, 0, len(args))
+	for _, a := range args {
+		parts = append(parts, a.name+": "+a.value)
+	}
+
+	sort.Strings(parts)
+
+	return "(" + strings.Join(parts, ", ") + ")"
+}
+
+// value parses a value and returns it in a canonical text form: the object fields
+// are sorted, the rest is as written.
+func (p *gqlParser) value() (string, error) {
+	t := p.cur()
+
+	switch {
+	case p.accept("$"):
+		n, err := p.name()
+
+		return "$" + n, err
+	case p.accept("["):
+		var items []string
+
+		for !p.accept("]") {
+			v, err := p.value()
+			if err != nil {
+				return "", err
+			}
+
+			items = append(items, v)
+		}
+
+		return "[" + strings.Join(items, ", ") + "]", nil
+	case p.accept("{"):
+		var fields []string
+
+		for !p.accept("}") {
+			n, err := p.name()
+			if err != nil {
+				return "", err
+			}
+
+			if err := p.expect(":"); err != nil {
+				return "", err
+			}
+
+			v, err := p.value()
+			if err != nil {
+				return "", err
+			}
+
+			fields = append(fields, n+": "+v)
+		}
+
+		sort.Strings(fields)
+
+		return "{" + strings.Join(fields, ", ") + "}", nil
+	case t.kind == "name", t.kind == "number", t.kind == "string":
+		p.pos++
+
+		return t.text, nil
+	}
+
+	return "", fmt.Errorf("expected a value, found %q", t.text)
+}
+
+func (p *gqlParser) selectionSet() ([]*gqlSelection, error) {
+	if err := p.expect("{"); err != nil {
+		return nil, err
+	}
+
+	var out []*gqlSelection
+
+	for !p.accept("}") {
+		if p.eof() {
+			return nil, fmt.Errorf("unterminated selection set")
+		}
+
+		s, err := p.selection()
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, s)
+	}
+
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty selection set")
+	}
+
+	return out, nil
+}
+
+func (p *gqlParser) selection() (*gqlSelection, error) {
+	if p.accept("...") {
+		if p.cur().kind == "name" && !p.peekName("on") {
+			n, _ := p.name()
+			s := &gqlSelection{kind: selSpread, name: n}
+
+			var err error
+
+			s.directives, err = p.directives()
+
+			return s, err
+		}
+
+		s := &gqlSelection{kind: selInline}
+
+		if p.peekName("on") {
+			p.pos++
+
+			n, err := p.name()
+			if err != nil {
+				return nil, err
+			}
+
+			s.name = n
+		}
+
+		var err error
+
+		if s.directives, err = p.directives(); err != nil {
+			return nil, err
+		}
+
+		s.sel, err = p.selectionSet()
+
+		return s, err
+	}
+
+	n, err := p.name()
+	if err != nil {
+		return nil, err
+	}
+
+	s := &gqlSelection{kind: selField, name: n}
+
+	if p.accept(":") {
+		s.alias = n
+
+		if s.name, err = p.name(); err != nil {
+			return nil, err
+		}
+	}
+
+	if s.args, err = p.arguments(); err != nil {
+		return nil, err
+	}
+
+	if s.directives, err = p.directives(); err != nil {
+		return nil, err
+	}
+
+	if p.peekPunct("{") {
+		s.sel, err = p.selectionSet()
+	}
+
+	return s, err
+}
+
+// looksLikeGraphQL reports whether s begins like an executable document, which is
+// how a Go string is told apart from a query before parsing it.
+func looksLikeGraphQL(s string) bool {
+	t := strings.TrimSpace(s)
+	for strings.HasPrefix(t, "#") {
+		nl := strings.IndexByte(t, '\n')
+		if nl < 0 {
+			return false
+		}
+
+		t = strings.TrimSpace(t[nl:])
+	}
+
+	for _, kw := range []string{"query", "mutation", "subscription", "fragment"} {
+		if strings.HasPrefix(t, kw) && (len(t) == len(kw) || !isNameRune(rune(t[len(kw)]))) {
+			return true
+		}
+	}
+
+	return strings.HasPrefix(t, "{")
+}
+
+func isNameRune(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) }
+
+// graphQLHandEdits compares an existing document with the one the generator writes
+// now and describes what the existing one has that the generator would not write.
+// What is only a field added to or removed from a selection set, or a difference in
+// the variables or arguments the generator has and the existing document lacks, is
+// the schema moving and is not reported. The result is empty when there is none.
+func graphQLHandEdits(existing, generated *gqlDoc) []string {
+	var out []string
+
+	frags := map[string]*gqlFragmentDef{}
+	for _, f := range generated.frags {
+		frags[f.name] = f
+	}
+
+	for _, f := range existing.frags {
+		g, ok := frags[f.name]
+		if !ok {
+			out = append(out, "named fragment "+f.name)
+
+			continue
+		}
+
+		out = append(out, diffSelections("fragment "+f.name, f.sel, g.sel)...)
+	}
+
+	for _, eop := range existing.ops {
+		gop := matchOperation(eop, generated.ops)
+		if gop == nil {
+			out = append(out, fmt.Sprintf("%s operation the generator does not write", eop.kind))
+
+			continue
+		}
+
+		out = append(out, diffOperation(eop, gop)...)
+	}
+
+	return out
+}
+
+func matchOperation(e *gqlOperation, gs []*gqlOperation) *gqlOperation {
+	for _, g := range gs {
+		if g.kind == e.kind && g.name == e.name {
+			return g
+		}
+	}
+
+	// The generator writes an unnamed operation; a hand-edited one may be named.
+	for _, g := range gs {
+		if g.kind == e.kind {
+			return g
+		}
+	}
+
+	return nil
+}
+
+func diffOperation(e, g *gqlOperation) []string {
+	var out []string
+
+	gvars := map[string]gqlVariable{}
+	for _, v := range g.vars {
+		gvars[v.name] = v
+	}
+
+	for _, v := range e.vars {
+		gv, ok := gvars[v.name]
+
+		switch {
+		case !ok:
+			out = append(out, "variable $"+v.name+" the generator does not declare")
+		case strings.ReplaceAll(gv.typ, "!", "") != strings.ReplaceAll(v.typ, "!", ""):
+			out = append(out, fmt.Sprintf("variable $%s is %s, the generator writes %s", v.name, v.typ, gv.typ))
+		case strictlyRequired(v.typ, gv.typ):
+			// The existing document requires what the schema leaves optional, as a hand
+			// edit does to make the call stricter. The reverse, the schema making a
+			// variable required, is the schema moving and is not reported.
+			out = append(out, fmt.Sprintf("variable $%s is %s, the generator writes %s", v.name, v.typ, gv.typ))
+		case gv.def != v.def:
+			out = append(out, fmt.Sprintf("variable $%s has a different default value", v.name))
+		}
+	}
+
+	out = append(out, diffDirectives("operation", e.directives, g.directives)...)
+
+	return append(out, diffSelections(e.kind, e.sel, g.sel)...)
+}
+
+func diffDirectives(where string, e, g []string) []string {
+	have := map[string]bool{}
+	for _, d := range g {
+		have[d] = true
+	}
+
+	var out []string
+
+	for _, d := range e {
+		if !have[d] {
+			out = append(out, where+" directive "+d+" the generator does not write")
+		}
+	}
+
+	return out
+}
+
+func diffSelections(path string, e, g []*gqlSelection) []string {
+	var out []string
+
+	gInlineCount := 0
+
+	for _, s := range g {
+		if s.kind == selInline {
+			gInlineCount++
+		}
+	}
+
+	for _, es := range e {
+		switch es.kind {
+		case selSpread:
+			if findSelection(g, es) == nil {
+				out = append(out, fmt.Sprintf("%s: fragment spread ...%s", path, es.name))
+			}
+		case selInline:
+			gs := findSelection(g, es)
+
+			switch {
+			case gs != nil:
+				out = append(out, diffDirectives(path+" ... on "+es.name, es.directives, gs.directives)...)
+				out = append(out, diffSelections(path+" ... on "+es.name, es.sel, gs.sel)...)
+			case gInlineCount == 0:
+				// The generator selects this position without any inline fragment, so the
+				// fragment was written by hand rather than added or dropped by the schema.
+				out = append(out, fmt.Sprintf("%s: inline fragment on %s the generator does not write", path, es.name))
+			}
+		case selField:
+			gs := findSelection(g, es)
+			if gs == nil {
+				// The field is no longer selected: the schema dropped it, or the generator
+				// leaves it out. Either way there is nothing of the existing one to compare.
+				continue
+			}
+
+			here := path + "." + es.name
+
+			if es.alias != "" && gs.alias != es.alias {
+				out = append(out, fmt.Sprintf("%s: alias %s", here, es.alias))
+
+				continue
+			}
+
+			out = append(out, diffArguments(here, es.args, gs.args)...)
+			out = append(out, diffDirectives(here, es.directives, gs.directives)...)
+			out = append(out, diffSelections(here, es.sel, gs.sel)...)
+		}
+	}
+
+	return out
+}
+
+// findSelection returns the selection of g that is the counterpart of e: the field
+// of the same name, the inline fragment on the same type or the spread of the same
+// fragment. An aliased field matches the same field under any alias, so that a
+// different alias is reported as one.
+func findSelection(g []*gqlSelection, e *gqlSelection) *gqlSelection {
+	var fallback *gqlSelection
+
+	for _, s := range g {
+		if s.kind != e.kind || s.name != e.name {
+			continue
+		}
+
+		if s.alias == e.alias {
+			return s
+		}
+
+		if fallback == nil {
+			fallback = s
+		}
+	}
+
+	if e.kind == selField && e.alias != "" {
+		return fallback
+	}
+
+	return nil
+}
+
+func diffArguments(where string, e, g []gqlArgument) []string {
+	gm := map[string]string{}
+	for _, a := range g {
+		gm[a.name] = a.value
+	}
+
+	var out []string
+
+	for _, a := range e {
+		v, ok := gm[a.name]
+
+		switch {
+		case !ok:
+			out = append(out, fmt.Sprintf("%s: argument %s the generator does not pass", where, a.name))
+		case v != a.value:
+			out = append(out, fmt.Sprintf("%s: argument %s is %s, the generator writes %s", where, a.name, a.value, v))
+		}
+	}
+
+	return out
+}
+
+// strictlyRequired reports whether the existing type of a variable is non-null at a
+// level where the generated one, of the same shape otherwise, is nullable.
+func strictlyRequired(existing, generated string) bool {
+	have := nonNullLevels(generated)
+
+	for level := range nonNullLevels(existing) {
+		if !have[level] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// nonNullLevels returns where a type has a `!`: the number of characters of the type
+// without any `!` that come before it, so two types of the same shape can be compared.
+func nonNullLevels(typ string) map[int]bool {
+	levels := map[int]bool{}
+	n := 0
+
+	for _, r := range typ {
+		switch {
+		case r == '!':
+			levels[n] = true
+		case unicode.IsSpace(r):
+		default:
+			n++
+		}
+	}
+
+	return levels
 }

@@ -731,3 +731,146 @@ func TestDecodeUnlistedImplementations(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestApplyNaming_TemplateOnlyLeavesOutTheOptionRewrites(t *testing.T) {
+	t.Parallel()
+
+	narrowed := CodeGen{NarrowedInterfaces: []string{"Entity"}}
+	assert.Contains(t, string(narrowed.applyNaming([]byte(narrowedDecoder))), "decode the fields they all share")
+
+	templateOnly := CodeGen{NarrowedInterfaces: []string{"Entity"}, TemplateOnly: true}
+	assert.Equal(t, narrowedDecoder, string(templateOnly.applyNaming([]byte(narrowedDecoder))))
+}
+
+const twoVariants = `package p
+
+import "context"
+
+func (a *P) GetDestinations(accountID int) (*R, error) {
+	return a.GetDestinationsWithContext(context.Background(), accountID)
+}
+
+func (a *P) GetDestinationsWithContext(ctx context.Context, accountID int) (*R, error) {
+	resp := getDestinationsAccountResponse{}
+	err := a.client.NerdGraphQueryWithContext(ctx, getDestinationsQuery, vars, &resp)
+	return nil, err
+}
+
+const getDestinationsQuery = ` + "`query { actor { account { x } } }`" + `
+
+func (a *P) GetDestinations() (*R, error) {
+	return a.GetDestinationsWithContext(context.Background())
+}
+
+func (a *P) GetDestinationsWithContext(ctx context.Context) (*R, error) {
+	resp := getDestinationsOrganizationResponse{}
+	err := a.client.NerdGraphQueryWithContext(ctx, getDestinationsQuery, vars, &resp)
+	return nil, err
+}
+
+const getDestinationsQuery = ` + "`query { actor { organization { x } } }`" + `
+`
+
+func TestRenameQueryMethods_SeparatesEndpointsOfOneName(t *testing.T) {
+	t.Parallel()
+
+	out, unmatched, err := RenameQueryMethods([]byte(twoVariants), []MethodRename{
+		{Response: "getDestinationsAccountResponse", Method: "GetDestinationsAccount", ContextMethod: "GetDestinationsWithContextAccount", Const: "getDestinationsQueryAccount"},
+		{Response: "getDestinationsOrganizationResponse", Method: "GetDestinationsOrganization", ContextMethod: "GetDestinationsOrganizationWithContext", Const: "getDestinationsOrganizationQuery"},
+		{Response: "missingResponse", Method: "Nope"},
+	})
+	require.NoError(t, err)
+
+	text := string(out)
+	for _, want := range []string{
+		"func (a *P) GetDestinationsAccount(accountID int)",
+		"return a.GetDestinationsWithContextAccount(context.Background(), accountID)",
+		"func (a *P) GetDestinationsWithContextAccount(ctx",
+		"ctx, getDestinationsQueryAccount, vars",
+		"const getDestinationsQueryAccount = `query { actor { account",
+		"func (a *P) GetDestinationsOrganization()",
+		"return a.GetDestinationsOrganizationWithContext(context.Background())",
+		"func (a *P) GetDestinationsOrganizationWithContext(ctx",
+		"ctx, getDestinationsOrganizationQuery, vars",
+		"const getDestinationsOrganizationQuery = `query { actor { organization",
+	} {
+		assert.Contains(t, text, want)
+	}
+
+	assert.NotContains(t, text, "getDestinationsQuery,")
+	assert.Len(t, unmatched, 1)
+}
+
+func TestRenameQueryMethods_TemplateWithoutContextVariantRenamesTheMethod(t *testing.T) {
+	t.Parallel()
+
+	src := "package p\n\nfunc (a *P) GetItems() {\n\tresp := itemsResponse{}\n\t_ = a.client.NerdGraphQuery(getItemsQuery, vars, &resp)\n}\n"
+
+	out, _, err := RenameQueryMethods([]byte(src), []MethodRename{{Response: "itemsResponse", Method: "ListItems", ContextMethod: "ListItemsCtx"}})
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "func (a *P) ListItems()")
+}
+
+func TestParseGraphQL(t *testing.T) {
+	t.Parallel()
+
+	doc, err := parseGraphQL("query($a: [Int!]! = [1, 2], $b: In = {y: \"s\", x: 1}) { alias: field(arg: $a, other: {k: ENUM}) @include(if: $b) { ... on T { id } ...Frag __typename } }\nfragment Frag on T { name }")
+	require.NoError(t, err)
+
+	require.Len(t, doc.ops, 1)
+	require.Len(t, doc.frags, 1)
+
+	op := doc.ops[0]
+	assert.Equal(t, "query", op.kind)
+	assert.Equal(t, "a", op.vars[0].name)
+	assert.Equal(t, "[Int!]!", op.vars[0].typ)
+	assert.Equal(t, "[1, 2]", op.vars[0].def)
+	assert.Equal(t, "{x: 1, y: \"s\"}", op.vars[1].def)
+
+	f := op.sel[0]
+	assert.Equal(t, "alias", f.alias)
+	assert.Equal(t, "field", f.name)
+	assert.Equal(t, []string{"@include(if: $b)"}, f.directives)
+	require.Len(t, f.sel, 3)
+	assert.Equal(t, selInline, f.sel[0].kind)
+	assert.Equal(t, selSpread, f.sel[1].kind)
+}
+
+func TestParseGraphQL_Shorthand(t *testing.T) {
+	t.Parallel()
+
+	doc, err := parseGraphQL(`{ a b(c: 1) { d } }`)
+	require.NoError(t, err)
+	assert.Equal(t, "query", doc.ops[0].kind)
+	assert.Len(t, doc.ops[0].sel, 2)
+}
+
+func TestParseGraphQL_Errors(t *testing.T) {
+	t.Parallel()
+
+	for _, src := range []string{
+		"",
+		"type A { b: C }",
+		"query { a",
+		"query { }",
+		"query { a(b: ) }",
+		"query ($a Int) { a }",
+		"query { a(b: \"open) }",
+		"fragment F { a }",
+	} {
+		_, err := parseGraphQL(src)
+		assert.Error(t, err, src)
+	}
+}
+
+func TestLooksLikeGraphQL(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, looksLikeGraphQL("query(\n$a: Int) { a }"))
+	assert.True(t, looksLikeGraphQL("  mutation { a }"))
+	assert.True(t, looksLikeGraphQL("# note\nquery { a }"))
+	assert.True(t, looksLikeGraphQL("{ a }"))
+	assert.False(t, looksLikeGraphQL("queryString"))
+	assert.False(t, looksLikeGraphQL(""))
+	assert.False(t, looksLikeGraphQL("hello"))
+}

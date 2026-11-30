@@ -31,9 +31,15 @@ type CodeGen struct {
 	// ReceiverRenames maps the type a template gave its methods' receivers to the
 	// type they should have, for the same reason (client_type_name).
 	ReceiverRenames map[string]string
+	// MethodRenames name the query methods of a template that writes one name for the
+	// endpoints that share a field name (see RenameQueryMethods).
+	MethodRenames []MethodRename
 	// TypeStandIns are identifiers the template printed for types it cannot print
 	// (see ReplaceTypeStandIns).
 	TypeStandIns []TypeStandIn
+	// TemplateOnly leaves out the rewrites that options ask for, OmitUnset and
+	// NarrowedInterfaces, so the output is what the template alone writes.
+	TemplateOnly bool
 	// OmitUnset lists, per generated method, the parameters whose variable is left
 	// out of the request when nil (see OmitUnsetArguments).
 	OmitUnset []UnsetArguments
@@ -135,13 +141,27 @@ func (c *CodeGen) applyNaming(rendered []byte) []byte {
 		}
 	}
 
+	if len(c.MethodRenames) > 0 {
+		if renamed, unmatched, err := RenameQueryMethods(out, c.MethodRenames); err == nil {
+			out = renamed
+
+			for _, r := range unmatched {
+				log.WithFields(log.Fields{
+					"file":     c.DestinationFile,
+					"method":   r.Method,
+					"response": r.Response,
+				}).Warn("found no method decoding into this response type to give the configured name; the template may not print the response type, and the method keeps the name the template gives it")
+			}
+		}
+	}
+
 	if len(c.TypeStandIns) > 0 {
 		if replaced, err := ReplaceTypeStandIns(out, c.TypeStandIns); err == nil {
 			out = replaced
 		}
 	}
 
-	if len(c.OmitUnset) > 0 {
+	if len(c.OmitUnset) > 0 && !c.TemplateOnly {
 		if rewritten, unmatched, err := OmitUnsetArguments(out, c.OmitUnset); err == nil {
 			out = rewritten
 
@@ -154,7 +174,7 @@ func (c *CodeGen) applyNaming(rendered []byte) []byte {
 		}
 	}
 
-	if len(c.NarrowedInterfaces) > 0 {
+	if len(c.NarrowedInterfaces) > 0 && !c.TemplateOnly {
 		if rewritten, err := DecodeUnlistedImplementations(out, c.NarrowedInterfaces); err == nil {
 			out = rewritten
 		}

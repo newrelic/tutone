@@ -3,9 +3,8 @@ package generate
 import (
 	"fmt"
 	"os"
-
-	log "github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
+	"slices"
+	"strings"
 
 	"github.com/newrelic/tutone/generators/command"
 	"github.com/newrelic/tutone/generators/nerdgraphclient"
@@ -14,6 +13,8 @@ import (
 	"github.com/newrelic/tutone/internal/config"
 	"github.com/newrelic/tutone/internal/schema"
 	"github.com/newrelic/tutone/pkg/fetch"
+	log "github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 )
 
 type GeneratorOptions struct {
@@ -21,6 +22,8 @@ type GeneratorOptions struct {
 	PackageNames           []string
 	Refetch                bool
 	IncludeIntegrationTest bool
+	// ReportFile, when set, is the file a JSON report of the run is written to, see Report.
+	ReportFile string
 }
 
 // Generate reads the configuration file and executes generators relevant to a particular package.
@@ -75,13 +78,67 @@ func Generate(options GeneratorOptions) error {
 		// "count_subscription": len(cfg.Subscriptions),
 	}).Info("starting code generation")
 
+	report := Report{}
+
 	for _, packageName := range packagesToGenerate(options, cfg.Packages) {
-		if err := generateForPackage(packageName, cfg, s, options.IncludeIntegrationTest); err != nil {
+		if err := generateAndReview(packageName, cfg, s, options, report); err != nil {
 			return err
 		}
 	}
 
+	if options.ReportFile != "" {
+		return report.Write(options.ReportFile)
+	}
+
 	return nil
+}
+
+// generateAndReview generates one package. A package whose files exist and that
+// derives from them is generated in passes, see generateDerived. When a report is asked
+// for, what the generation did to the package's existing code is reviewed.
+func generateAndReview(packageName string, cfg *config.Config, s *schema.Schema, options GeneratorOptions, report Report) error {
+	pkg := findPackageConfigByName(packageName, cfg.Packages)
+	if pkg == nil {
+		return generateForPackage(packageName, cfg, s, options.IncludeIntegrationTest)
+	}
+
+	existing, err := readPackageSources(pkg.GetDestinationPath())
+	if err != nil {
+		return fmt.Errorf("reading the existing code of package %s: %w", packageName, err)
+	}
+
+	if len(existing) > 0 && pkg.GetDeriveFromExisting() && pkg.GetPreserveHandWritten() {
+		return generateDerived(*pkg, cfg, s, options, existing, report)
+	}
+
+	// Two endpoints of one name under different paths get the names their scopes give.
+	named := *pkg
+	named.AssignScopedMethodNames()
+
+	if err := checkOperationsGenerate(&named, s, existing); err != nil {
+		return err
+	}
+
+	cfg = withPackage(cfg, named)
+
+	if err := generateForPackage(packageName, cfg, s, options.IncludeIntegrationTest); err != nil {
+		return err
+	}
+
+	if _, err := pruneUnusedNewTypes(pkg.GetDestinationPath(), existing); err != nil {
+		return fmt.Errorf("package %s: dropping unused generated types: %w", packageName, err)
+	}
+
+	if options.ReportFile == "" {
+		return nil
+	}
+
+	final, err := readPackageSources(pkg.GetDestinationPath())
+	if err != nil {
+		return fmt.Errorf("reading the generated code of package %s: %w", packageName, err)
+	}
+
+	return report.Review(packageName, existing, final, nil)
 }
 
 // packagesToGenerate returns the package named by --package, else the packages named by --packages, else
@@ -207,4 +264,114 @@ func getGeneratorByName(name string, matchSet map[string]codegen.Generator) (*co
 	}
 
 	return nil, fmt.Errorf("no generator named %s found", name)
+}
+
+// checkOperationsGenerate fails when an endpoint or a mutation of the package that is
+// not kept as it is cannot be generated from the schema: its path, field or mutation is
+// not there, or a type it needs is not. A new or updated operation that cannot be made
+// must not leave the run looking successful. An operation the existing code already has a
+// method for is kept with a warning instead, which is what keeps the code of a schema
+// that shows less than the one it was made from. In a package that has code, an endpoint
+// or mutation name the schema does not have at all is a warning too. The error names the
+// package, each operation and its cause.
+func checkOperationsGenerate(pkg *config.PackageConfig, s *schema.Schema, existing map[string][]byte) error {
+	var problems []string
+
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
+	// Types the schema lacks, for the operations it has.
+	for _, u := range schema.UnresolvedOperations(s, pkg) {
+		if pkg.KeepsOperation(u.Key()) {
+			continue
+		}
+
+		add("%s %q: not in the schema: %s", u.Kind, u.Name, strings.Join(u.Missing, ", "))
+	}
+
+	for _, q := range pkg.Queries {
+		typePath, pathErr := s.LookupQueryTypesByFieldPath(q.Path)
+
+		for _, e := range q.Endpoints {
+			if e.KeepExisting || pkg.KeepsOperation("endpoint:"+e.Name) {
+				continue
+			}
+
+			// A path the schema lacks is reported above, with the types it lacks.
+			if pathErr != nil || len(typePath) == 0 {
+				continue
+			}
+
+			last := typePath[len(typePath)-1]
+			if slices.ContainsFunc(last.Fields, func(f schema.Field) bool { return f.Name == e.Name }) {
+				continue
+			}
+
+			cause := fmt.Sprintf("no field %q on type %s", e.Name, last.Name)
+
+			// In a package that has code, an entry the schema has no field for is one the
+			// schema dropped, or one that never was (client-go's maintenancewindow has such
+			// a stale entry): a warning, as it was. In a new package everything is new.
+			method, ctxMethod := e.MethodNames()
+			if len(existing) > 0 {
+				log.WithFields(log.Fields{"package": pkg.Name, "endpoint": e.Name, "path": q.Path}).Warnf("%s; nothing is generated for it and the existing code, if any, is kept as it is (existing method: %t)", cause, existingHasMethod(existing, method, ctxMethod))
+
+				continue
+			}
+
+			add("endpoint %q (path %s): %s", e.Name, strings.Join(q.Path, "."), cause)
+		}
+	}
+
+	if s.MutationType != nil {
+		for _, m := range pkg.Mutations {
+			if m.KeepExisting || len(s.LookupMutationsByPattern(m.Name)) > 0 {
+				continue
+			}
+
+			if len(existing) > 0 {
+				log.WithFields(log.Fields{"package": pkg.Name, "mutation": m.Name}).Warnf("the schema has no such mutation; nothing is generated for it and the existing code, if any, is kept as it is (existing method: %t)", existingHasMutation(existing, m.Name))
+
+				continue
+			}
+
+			add("mutation %q: the schema has no mutation of this name", m.Name)
+		}
+	}
+
+	if len(problems) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("package %s: cannot generate %d operation(s) that are new or changed:\n  %s", pkg.Name, len(problems), strings.Join(problems, "\n  "))
+}
+
+// existingHasMethod reports whether a client file of the existing code declares a method.
+func existingHasMethod(existing map[string][]byte, method, ctxMethod string) bool {
+	for file, src := range existing {
+		if !strings.HasSuffix(file, ".go") {
+			continue
+		}
+
+		if _, ok, err := codegen.MethodDeclarations(src, method, ctxMethod); err == nil && ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// existingHasMutation reports whether the existing code has a method for a mutation that
+// the config names by pattern.
+func existingHasMutation(existing map[string][]byte, pattern string) bool {
+	for file, src := range existing {
+		if !strings.HasSuffix(file, ".go") {
+			continue
+		}
+
+		if codegen.HasMutationMethod(src, pattern) {
+			return true
+		}
+	}
+
+	return false
 }

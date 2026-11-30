@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -86,9 +87,43 @@ type PackageConfig struct {
 	// them keeps compiling. It adds nothing the existing file lacks. It needs
 	// PreserveHandWritten. Defaults to false.
 	KeepRemovedFields bool `yaml:"keep_removed_fields,omitempty"`
+	// OptionalInputPointers makes a field of an input type that is a nullable, non-list
+	// input object a pointer, so an unset one is left out of the request instead of sent
+	// as an empty object, which Go's encoding/json would do for a value even with
+	// omitempty. A field's own `pointer: false` wins. Defaults to true.
+	OptionalInputPointers *bool `yaml:"optional_input_pointers,omitempty"`
+
+	// DeriveFromExisting makes a regeneration read the package's existing code and
+	// configure the generation so that hand edits survive it: field and argument
+	// shapes, types taken from other packages, names, and the hand-written code a
+	// declaration keeps. What the config sets explicitly always wins. It only has an
+	// effect when the package's files already exist. Defaults to true.
+	DeriveFromExisting *bool `yaml:"derive_from_existing,omitempty"`
 
 	// Transient property which is set by using the --include-integration-test flag.
 	IncludeIntegrationTest bool
+
+	// KeepNames is set by a regeneration that derives from the existing code: the
+	// declarations the existing files keep as they are, in the form MergeHandWritten
+	// takes. It is never read from the config file.
+	KeepNames []string `yaml:"-"`
+
+	// TemplateOnly is set for the pass of a regeneration that writes what the template
+	// alone writes: the rewrites the package's options ask for (narrowed interfaces,
+	// leaving unset arguments out) are not made. It is never read from the config file.
+	TemplateOnly bool `yaml:"-"`
+
+	// KeptOperations is set by a regeneration that derives from the existing code: the
+	// operations the package already has, as "mutation:<field>" or "endpoint:<name>", whose
+	// types the schema does not have. Their code is kept as it is, and a failure to expand
+	// their types is a warning, not an error. It is never read from the config file.
+	KeptOperations []string `yaml:"-"`
+}
+
+// OptionalInputPointersEnabled reports whether nullable input-object fields of input
+// types are generated as pointers. It is on unless the package turns it off.
+func (c *PackageConfig) OptionalInputPointersEnabled() bool {
+	return c == nil || c.OptionalInputPointers == nil || *c.OptionalInputPointers
 }
 
 // GetFileName returns the stem for generated file names.
@@ -125,6 +160,17 @@ func (c *PackageConfig) DefaultClientTypeName() string {
 	return strings.Title(c.Name)
 }
 
+// HasGenerator reports whether the package uses the named generator.
+func (c *PackageConfig) HasGenerator(name string) bool {
+	for _, g := range c.Generators {
+		if g == name {
+			return true
+		}
+	}
+
+	return false
+}
+
 // GeneratesClient reports whether the package has the nerdgraphclient generator, which
 // makes the methods that call the API.
 func (c *PackageConfig) GeneratesClient() bool {
@@ -140,6 +186,16 @@ func (c *PackageConfig) GeneratesClient() bool {
 // GetPreserveHandWritten reports whether hand-written declarations are kept, defaulting to true.
 func (c *PackageConfig) GetPreserveHandWritten() bool {
 	return c.PreserveHandWritten == nil || *c.PreserveHandWritten
+}
+
+// KeepsOperation reports whether key, "mutation:<field>" or "endpoint:<name>", is in KeptOperations.
+func (c *PackageConfig) KeepsOperation(key string) bool {
+	return slices.Contains(c.KeptOperations, key)
+}
+
+// GetDeriveFromExisting reports whether a regeneration derives its options from the existing code, defaulting to true.
+func (c *PackageConfig) GetDeriveFromExisting() bool {
+	return c.DeriveFromExisting == nil || *c.DeriveFromExisting
 }
 
 // Query is the information necessary to build a query method.  The Paths
@@ -221,6 +277,33 @@ type MutationConfig struct {
 	// constant stay in the file as hand-written code, for a mutation that was
 	// renamed or reshaped by hand.
 	KeepExisting bool `yaml:"keep_existing,omitempty"`
+	// UpdateExisting makes the method take the signature the schema gives it now, as
+	// configured here, instead of the one the existing file's method has. Without it,
+	// regenerating keeps the existing parameters: arguments the method lacks are left
+	// out, and the Go types and names it uses are kept (see DeriveOperationOverlay).
+	UpdateExisting bool `yaml:"update_existing,omitempty"`
+}
+
+// MethodNames are the Go names of the endpoint's method and of its WithContext variant,
+// as the generator names them.
+func (e EndpointConfig) MethodNames() (method, ctxMethod string) {
+	name := e.Name
+	if name != "" {
+		name = strings.ToUpper(name[:1]) + name[1:]
+	}
+
+	method = "Get" + name
+
+	if e.MethodName != "" {
+		method = e.MethodName
+	}
+
+	ctxMethod = method + "WithContext"
+	if e.ContextMethodName != "" {
+		ctxMethod = e.ContextMethodName
+	}
+
+	return method, ctxMethod
 }
 
 type EndpointConfig struct {
@@ -240,6 +323,13 @@ type EndpointConfig struct {
 	// ArgumentGoTypes maps a GraphQL argument name to the Go type of its parameter,
 	// e.g. {cursor: "*string"}. An unknown name is an error.
 	ArgumentGoTypes map[string]string `yaml:"argument_go_types,omitempty"`
+	// RenameArguments maps a GraphQL argument name to the Go parameter name. An unknown
+	// name is an error.
+	RenameArguments map[string]string `yaml:"rename_arguments,omitempty"`
+	// UpdateExisting makes the method take the signature the schema gives it now, as
+	// configured here, instead of the one the existing file's method has (see
+	// MutationConfig.UpdateExisting).
+	UpdateExisting bool `yaml:"update_existing,omitempty"`
 	// IncludeOptionalArguments makes the method take each optional (nullable) argument
 	// of the endpoint and of its path fields as a pointer, or as the slice it is for a
 	// list, so a caller can leave it unset or send a zero value on purpose. An unset argument is
@@ -253,6 +343,10 @@ type EndpointConfig struct {
 	// It defaults to "Get" plus the endpoint name. Set it on each of two endpoints
 	// that share a name under different query paths.
 	MethodName string `yaml:"method_name,omitempty"`
+	// QueryConstName is the name of the constant that holds the query, read from the
+	// existing code when it spells it other than "get" + MethodName + "Query". It is
+	// never read from the config file.
+	QueryConstName string `yaml:"-"`
 	// ContextMethodName is the Go name of the variant that takes a context.Context,
 	// for templates that generate one. It defaults to MethodName plus "WithContext".
 	// Set it when an existing exported name puts the suffix elsewhere, e.g.
@@ -428,6 +522,13 @@ func warnIgnoredKeys(c *Config) {
 			}
 		}
 
+		if names := updateExistingKept(p); len(names) > 0 {
+			log.WithFields(log.Fields{
+				"package": p.Name,
+				"entries": names,
+			}).Warn("update_existing has no effect together with keep_existing; the existing code is kept as it is")
+		}
+
 		if names := keepExistingNames(p); len(names) > 0 && !p.GetPreserveHandWritten() {
 			log.WithFields(log.Fields{
 				"package": p.Name,
@@ -470,6 +571,27 @@ func keepExistingNames(p PackageConfig) []string {
 	return names
 }
 
+// updateExistingKept returns the mutations and endpoints that set both update_existing and keep_existing.
+func updateExistingKept(p PackageConfig) []string {
+	var names []string
+
+	for _, m := range p.Mutations {
+		if m.UpdateExisting && m.KeepExisting {
+			names = append(names, m.Name)
+		}
+	}
+
+	for _, q := range p.Queries {
+		for _, e := range q.Endpoints {
+			if e.UpdateExisting && e.KeepExisting {
+				names = append(names, e.Name)
+			}
+		}
+	}
+
+	return names
+}
+
 // duplicateTypeNames returns the type names that appear in more than one entry.
 // Lookups use the first entry, so settings on a later one are silently ignored.
 func duplicateTypeNames(types []TypeConfig) []string {
@@ -488,4 +610,162 @@ func duplicateTypeNames(types []TypeConfig) []string {
 	}
 
 	return dups
+}
+
+// EndpointRef locates an endpoint of a package config: Queries[Query].Endpoints[Endpoint].
+type EndpointRef struct {
+	Query    int
+	Endpoint int
+}
+
+// EndpointNameAssignment is a method name given to an endpoint that had none.
+type EndpointNameAssignment struct {
+	Path       []string
+	Endpoint   string
+	MethodName string
+}
+
+// CloneQueries gives the package its own copy of Queries and of each query's
+// endpoints, so a change to an endpoint does not reach the config it came from.
+func (c *PackageConfig) CloneQueries() {
+	out := make([]Query, len(c.Queries))
+
+	for i, q := range c.Queries {
+		out[i] = q
+		out[i].Endpoints = slices.Clone(q.Endpoints)
+	}
+
+	c.Queries = out
+}
+
+// generatesEndpoint reports whether the endpoint is one the generator writes a method for.
+func (c *PackageConfig) generatesEndpoint(e EndpointConfig) bool {
+	return !e.KeepExisting && !c.KeepsOperation("endpoint:"+e.Name)
+}
+
+// EndpointCollisions groups the endpoints that the generator would give the same method
+// name: one endpoint name under several query paths, the case a method_name is for.
+// An endpoint kept as it is takes no part. Each group lists its endpoints in config
+// order, and the groups come in the order of their first endpoint.
+func (c *PackageConfig) EndpointCollisions() [][]EndpointRef {
+	byName := map[string][]EndpointRef{}
+
+	var order []string
+
+	for qi, q := range c.Queries {
+		for ei, e := range q.Endpoints {
+			if !c.generatesEndpoint(e) {
+				continue
+			}
+
+			method, _ := e.MethodNames()
+			if _, seen := byName[method]; !seen {
+				order = append(order, method)
+			}
+
+			byName[method] = append(byName[method], EndpointRef{Query: qi, Endpoint: ei})
+		}
+	}
+
+	var out [][]EndpointRef
+
+	for _, name := range order {
+		if len(byName[name]) > 1 {
+			out = append(out, byName[name])
+		}
+	}
+
+	return out
+}
+
+// AssignScopedMethodNames gives each endpoint that would share its method name with
+// another one in the package, and that has no method_name, the name
+// "Get" + the endpoint name capitalised + the scope of its path capitalised, such as
+// GetChannelsOrganization for channels under actor.organization.aiNotifications.
+//
+// The scope is made of the path elements, in order, at the positions where the paths of
+// the colliding endpoints differ: for [actor account aiNotifications] and
+// [actor organization aiNotifications] that is the second element, Account and
+// Organization. An endpoint with a method_name, explicit or derived from the existing
+// code, keeps it. Endpoints whose paths do not differ are left alone, and the duplicate
+// stays the error it is. It changes the package's own copy of Queries, never the config it came from,
+// and returns what it set.
+func (c *PackageConfig) AssignScopedMethodNames() []EndpointNameAssignment {
+	var out []EndpointNameAssignment
+
+	collisions := c.EndpointCollisions()
+	if len(collisions) == 0 {
+		return nil
+	}
+
+	c.CloneQueries()
+
+	for _, group := range collisions {
+		differing := differingPositions(c, group)
+		if len(differing) == 0 {
+			continue
+		}
+
+		for _, ref := range group {
+			e := &c.Queries[ref.Query].Endpoints[ref.Endpoint]
+			if e.MethodName != "" {
+				continue
+			}
+
+			var scope strings.Builder
+
+			for _, i := range differing {
+				if i < len(c.Queries[ref.Query].Path) {
+					scope.WriteString(upperFirst(c.Queries[ref.Query].Path[i]))
+				}
+			}
+
+			e.MethodName, _ = e.MethodNames()
+			e.MethodName += scope.String()
+
+			out = append(out, EndpointNameAssignment{Path: slices.Clone(c.Queries[ref.Query].Path), Endpoint: e.Name, MethodName: e.MethodName})
+		}
+	}
+
+	return out
+}
+
+// differingPositions are the positions at which the paths of the group are not all the same.
+func differingPositions(c *PackageConfig, group []EndpointRef) []int {
+	longest := 0
+
+	for _, ref := range group {
+		longest = max(longest, len(c.Queries[ref.Query].Path))
+	}
+
+	var out []int
+
+	for i := range longest {
+		seen := map[string]bool{}
+
+		for _, ref := range group {
+			p := c.Queries[ref.Query].Path
+
+			el := ""
+			if i < len(p) {
+				el = p[i]
+			}
+
+			seen[el] = true
+		}
+
+		if len(seen) > 1 {
+			out = append(out, i)
+		}
+	}
+
+	return out
+}
+
+func upperFirst(s string) string {
+	if s == "" {
+		return s
+	}
+
+	return strings.ToUpper(s[:1]) + s[1:]
 }

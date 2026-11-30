@@ -18,6 +18,7 @@ var (
 	packageNames           []string
 	refetch                bool
 	includeIntegrationTest bool
+	reportFile             string
 )
 
 var Command = &cobra.Command{
@@ -45,6 +46,7 @@ is up to date with your configured GraphQL API.
 			PackageNames:           packageNames,
 			Refetch:                refetch,
 			IncludeIntegrationTest: includeIntegrationTest,
+			ReportFile:             reportFile,
 		})
 	},
 }
@@ -59,5 +61,6 @@ func init() {
 	util.LogIfError(log.ErrorLevel, viper.BindPFlag("generate.type_file", Command.Flags().Lookup("types")))
 
 	Command.Flags().BoolVar(&refetch, "refetch", false, "Force a refetch of your GraphQL schema to ensure the generated types are up to date.")
+	Command.Flags().StringVar(&reportFile, "report", "", "Write a JSON report of the run to this file: for each package, the hand-written code a regeneration must keep and the exported declarations whose signature or shape changed. See docs/package-schema.md.")
 	Command.Flags().BoolVar(&includeIntegrationTest, "include-integration-test", false, "Generate a basic scaffolded integration test file for the associated package.")
 }

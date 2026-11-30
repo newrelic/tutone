@@ -6,10 +6,9 @@ package schema
 import (
 	"testing"
 
+	"github.com/newrelic/tutone/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/newrelic/tutone/internal/config"
 )
 
 // argumentSchema has, under the root, a field with an argument and two levels of
@@ -111,4 +110,57 @@ func TestSchema_BuildQueryArgsForEndpoint_EveryArgument(t *testing.T) {
 		{Key: "cursor", Value: "String"},
 		{Key: "tags", Value: "[String!]!"},
 	}, s.BuildQueryArgsForEndpoint(aisle, []string{"items"}))
+}
+
+func TestExpandTypes_EndpointArgumentTypes(t *testing.T) {
+	t.Parallel()
+
+	scalar := func(name string) TypeRef { return TypeRef{Kind: KindScalar, Name: name} }
+	obj := func(name string) TypeRef { return TypeRef{Kind: KindObject, Name: name} }
+	listOf := func(r TypeRef) TypeRef { return TypeRef{Kind: KindList, OfType: &r} }
+	input := func(name string) TypeRef { return TypeRef{Kind: KindInputObject, Name: name} }
+
+	s := &Schema{
+		MutationType: &Type{Name: "RootMutationType", Kind: KindObject},
+		Types: []*Type{
+			{Name: "RootQueryType", Kind: KindObject, Fields: []Field{{Name: "admin", Type: obj("Admin")}}},
+			{Name: "Admin", Kind: KindObject, Fields: []Field{
+				{
+					Name: "orgs",
+					Type: obj("Orgs"),
+					Args: []Field{
+						{Name: "sort", Type: listOf(input("OrgSort"))},
+						{Name: "legacy", Type: input("LegacyFilter")},
+					},
+				},
+				{Name: "other", Type: obj("Orgs"), Args: []Field{{Name: "unrelated", Type: input("Unrelated")}}},
+			}},
+			{Name: "Orgs", Kind: KindObject, Fields: []Field{{Name: "id", Type: scalar("String")}}},
+			{Name: "OrgSort", Kind: KindInputObject, InputFields: []Field{{Name: "by", Type: input("SortKey")}}},
+			{Name: "SortKey", Kind: KindInputObject, InputFields: []Field{{Name: "name", Type: scalar("String")}}},
+			{Name: "LegacyFilter", Kind: KindInputObject, InputFields: []Field{{Name: "name", Type: scalar("String")}}},
+			{Name: "Unrelated", Kind: KindInputObject, InputFields: []Field{{Name: "name", Type: scalar("String")}}},
+		},
+	}
+
+	pkg := func(exclude ...string) *config.PackageConfig {
+		return &config.PackageConfig{Queries: []config.Query{{
+			Path:      []string{"admin"},
+			Endpoints: []config.EndpointConfig{{Name: "orgs", ExcludeArguments: exclude}},
+		}}}
+	}
+
+	names := expandedNames(t, s, pkg())
+	assert.Contains(t, names, "OrgSort", "the type of an argument is generated")
+	assert.Contains(t, names, "SortKey", "and the types it refers to")
+	assert.Contains(t, names, "LegacyFilter")
+	assert.NotContains(t, names, "Unrelated", "only the endpoint's own arguments")
+
+	names = expandedNames(t, s, pkg("legacy"))
+	assert.Contains(t, names, "OrgSort")
+	assert.NotContains(t, names, "LegacyFilter", "an excluded argument is not a parameter")
+
+	kept := pkg()
+	kept.Queries[0].Endpoints[0].KeepExisting = true
+	assert.NotContains(t, expandedNames(t, s, kept), "OrgSort")
 }

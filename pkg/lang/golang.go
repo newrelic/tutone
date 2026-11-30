@@ -179,7 +179,12 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 	for _, pkgQuery := range pkgConfig.Queries {
 		typePath, err := s.LookupQueryTypesByFieldPath(pkgQuery.Path)
 		if err != nil {
-			log.Error(err)
+			if keptAllEndpoints(pkgConfig, pkgQuery) {
+				log.WithFields(log.Fields{"path": pkgQuery.Path}).Warnf("%s; the existing code of its endpoints is kept as it is", err)
+			} else {
+				log.Error(err)
+			}
+
 			continue
 		}
 
@@ -199,7 +204,7 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 		// ... we want to generate the method based on the Type of the field 'cloud'.
 		for _, endpoint := range pkgQuery.Endpoints {
 			// Kept as it is, so it also takes no part in the duplicate check below.
-			if endpoint.KeepExisting {
+			if endpoint.KeepExisting || pkgConfig.KeepsOperation("endpoint:"+endpoint.Name) {
 				continue
 			}
 
@@ -211,6 +216,7 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 
 					method := goMethodForField(field, pkgConfig, inputFields, methodArgOptions{
 						Exclude:         endpoint.ExcludeArguments,
+						Rename:          endpoint.RenameArguments,
 						GoTypes:         endpoint.ArgumentGoTypes,
 						IncludeOptional: endpoint.IncludeOptionalArguments,
 						OmitZero:        true,
@@ -235,6 +241,10 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 						method.QueryConstName = lowerFirst(endpoint.MethodName) + "Query"
 					}
 
+					if endpoint.QueryConstName != "" {
+						method.QueryConstName = endpoint.QueryConstName
+					}
+
 					method.ContextMethodName = method.MethodName + "WithContext"
 					if endpoint.ContextMethodName != "" {
 						method.ContextMethodName = endpoint.ContextMethodName
@@ -257,6 +267,28 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 	return &methods, nil
 }
 
+// ArgumentConfigError is a failure of the argument settings of one mutation or endpoint
+// of a package config: a setting that names an argument the operation does not take, or
+// excludes one the API requires. Its text is the message of the underlying error.
+type ArgumentConfigError struct {
+	// Kind is "mutation" or "endpoint".
+	Kind string
+	// Name is the name of the config entry and MethodName its method_name, for an endpoint.
+	Name       string
+	MethodName string
+	// Argument is the GraphQL argument the setting names.
+	Argument string
+	Err      error
+}
+
+func (e *ArgumentConfigError) Error() string { return e.Err.Error() }
+
+func (e *ArgumentConfigError) Unwrap() error { return e.Err }
+
+func argumentConfigError(kind, name, methodName, argument string, err error) error {
+	return &ArgumentConfigError{Kind: kind, Name: name, MethodName: methodName, Argument: argument, Err: err}
+}
+
 // checkEndpointArguments fails when exclude_arguments names something the
 // endpoint does not take, or leaves out an argument the API requires.
 func checkEndpointArguments(endpoint config.EndpointConfig, field schema.Field) error {
@@ -270,13 +302,15 @@ func checkEndpointArguments(endpoint config.EndpointConfig, field schema.Field) 
 
 			found = true
 
-			if a.IsRequired() {
-				return fmt.Errorf("endpoint %q: exclude_arguments names %q, which the API requires", endpoint.Name, name)
+			// Only an argument that is itself non-null is required: `[Item!]` is an
+			// optional list of non-null items, which IsRequired also reports.
+			if !a.Type.IsNullable() {
+				return argumentConfigError("endpoint", endpoint.Name, endpoint.MethodName, name, fmt.Errorf("endpoint %q: exclude_arguments names %q, which the API requires", endpoint.Name, name))
 			}
 		}
 
 		if !found {
-			return fmt.Errorf("endpoint %q: exclude_arguments names %q, which is not an argument of the endpoint", endpoint.Name, name)
+			return argumentConfigError("endpoint", endpoint.Name, endpoint.MethodName, name, fmt.Errorf("endpoint %q: exclude_arguments names %q, which is not an argument of the endpoint", endpoint.Name, name))
 		}
 	}
 
@@ -290,7 +324,21 @@ func checkEndpointArguments(endpoint config.EndpointConfig, field schema.Field) 
 		}
 
 		if !found {
-			return fmt.Errorf("endpoint %q: argument_go_types names %q, which is not an argument of the endpoint", endpoint.Name, name)
+			return argumentConfigError("endpoint", endpoint.Name, endpoint.MethodName, name, fmt.Errorf("endpoint %q: argument_go_types names %q, which is not an argument of the endpoint", endpoint.Name, name))
+		}
+	}
+
+	for name := range endpoint.RenameArguments {
+		found := false
+
+		for _, a := range field.Args {
+			if a.Name == name {
+				found = true
+			}
+		}
+
+		if !found {
+			return argumentConfigError("endpoint", endpoint.Name, endpoint.MethodName, name, fmt.Errorf("endpoint %q: rename_arguments names %q, which is not an argument of the endpoint", endpoint.Name, name))
 		}
 	}
 
@@ -371,6 +419,11 @@ func GenerateGoMethodMutationsForPackage(s *schema.Schema, genConfig *config.Gen
 		return &methods, nil
 	}
 
+	// Every mutation is kept as it is, so none is left to generate.
+	if len(pkgConfig.KeptOperations) > 0 {
+		return nil, nil
+	}
+
 	return nil, fmt.Errorf("no methods for package")
 }
 
@@ -399,6 +452,11 @@ func generatedMutations(s *schema.Schema, pkgConfig *config.PackageConfig) ([]ge
 		}
 
 		for _, field := range fields {
+			// The package has it and the schema cannot make it: it stays as it is.
+			if pkgConfig.KeepsOperation("mutation:" + field.Name) {
+				continue
+			}
+
 			method := goMethodForField(field, pkgConfig, nil, methodArgOptions{
 				Exclude: pkgMutation.ExcludeArguments,
 				Rename:  pkgMutation.RenameArguments,
@@ -465,23 +523,39 @@ func checkArgumentConfig(cfg config.MutationConfig, mutations []schema.Field) er
 
 	for _, name := range cfg.ExcludeArguments {
 		if !has(name) {
-			return fmt.Errorf("mutation %q: exclude_arguments names %q, which is not an argument of any matching mutation", cfg.Name, name)
+			return argumentConfigError("mutation", cfg.Name, "", name, fmt.Errorf("mutation %q: exclude_arguments names %q, which is not an argument of any matching mutation", cfg.Name, name))
 		}
 	}
 
 	for name := range cfg.RenameArguments {
 		if !has(name) {
-			return fmt.Errorf("mutation %q: rename_arguments names %q, which is not an argument of any matching mutation", cfg.Name, name)
+			return argumentConfigError("mutation", cfg.Name, "", name, fmt.Errorf("mutation %q: rename_arguments names %q, which is not an argument of any matching mutation", cfg.Name, name))
 		}
 	}
 
 	for name := range cfg.ArgumentGoTypes {
 		if !has(name) {
-			return fmt.Errorf("mutation %q: argument_go_types names %q, which is not an argument of any matching mutation", cfg.Name, name)
+			return argumentConfigError("mutation", cfg.Name, "", name, fmt.Errorf("mutation %q: argument_go_types names %q, which is not an argument of any matching mutation", cfg.Name, name))
 		}
 	}
 
 	return nil
+}
+
+// keptAllEndpoints reports whether every endpoint of the query is one the package keeps
+// as it is, because the schema cannot make it.
+func keptAllEndpoints(pkgConfig *config.PackageConfig, q config.Query) bool {
+	if len(q.Endpoints) == 0 {
+		return false
+	}
+
+	for _, e := range q.Endpoints {
+		if !e.KeepExisting && !pkgConfig.KeepsOperation("endpoint:"+e.Name) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // KeptNames returns the names an existing file keeps as they are for the expanded
@@ -1072,9 +1146,37 @@ func getStructField(f schema.Field, pkgConfig *config.PackageConfig, parentType 
 		TypeName:    typeName,
 	}
 
-	applyFieldConfig(&field, getTypeConfig(parentType.Name, pkgConfig.Types).GetFieldConfig(f.Name))
+	fc := getTypeConfig(parentType.Name, pkgConfig.Types).GetFieldConfig(f.Name)
+
+	if optionalInputPointer(f, field, pkgConfig, parentType, fc) {
+		field.Type = "*" + field.Type
+	}
+
+	applyFieldConfig(&field, fc)
 
 	return field
+}
+
+// optionalInputPointer reports whether the field is an optional nested input: a nullable,
+// non-list field of an input type whose own type is an input object. Go's encoding/json
+// never omits a struct value, so as a value it is always sent, as an empty object when the
+// caller sets nothing, and the API rejects that; a pointer is left out when nil. It is
+// governed by the package's optional_input_pointers option, and a field's own
+// `pointer: false` or `go_type` wins.
+func optionalInputPointer(f schema.Field, field GoStructField, pkgConfig *config.PackageConfig, parentType *schema.Type, fc *config.FieldConfig) bool {
+	if !pkgConfig.OptionalInputPointersEnabled() || parentType == nil || parentType.Kind != schema.KindInputObject {
+		return false
+	}
+
+	if !f.Type.IsNullable() || f.Type.IsList() || !f.Type.IsInputObject() || field.IsList || field.IsInterface || nilable(field.Type) {
+		return false
+	}
+
+	if fc != nil && (fc.GoType != "" || (fc.Pointer != nil && !*fc.Pointer)) {
+		return false
+	}
+
+	return true
 }
 
 var tagValueRe = regexp.MustCompile(`(\w+:"[^",]*)(,[^"]*)?"`)
@@ -1146,7 +1248,12 @@ func constrainedResponseStructs(s *schema.Schema, pkgConfig *config.PackageConfi
 		// Retrieve the corresponding types for each of the field names in the query config.
 		pathTypes, err := s.LookupQueryTypesByFieldPath(query.Path)
 		if err != nil {
-			log.Error(err)
+			if keptAllEndpoints(pkgConfig, query) {
+				log.WithFields(log.Fields{"path": query.Path}).Warnf("%s; the existing code of its endpoints is kept as it is", err)
+			} else {
+				log.Error(err)
+			}
+
 			continue
 		}
 

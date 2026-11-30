@@ -3,6 +3,7 @@ package nerdgraphclient
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -141,11 +142,13 @@ func (g *Generator) Execute(genConfig *config.GeneratorConfig, pkgConfig *config
 		// Only explicit go_package_name and client_type_name override what the template writes.
 		GoPackageName:   pkgConfig.GoPackageName,
 		ReceiverRenames: clientTypeRenames(pkgConfig),
+		MethodRenames:   methodRenames(g.Queries),
 		TypeStandIns:    typeStandIns(g.Mutations),
 		OmitUnset:       omitUnset(g.Queries, g.Mutations),
 
+		TemplateOnly:        pkgConfig.TemplateOnly,
 		PreserveHandWritten: pkgConfig.GetPreserveHandWritten(),
-		KeepNames:           g.KeepExisting,
+		KeepNames:           append(slices.Clone(g.KeepExisting), pkgConfig.KeepNames...),
 	}
 
 	err = c.WriteFile(g)
@@ -194,6 +197,23 @@ func clientTypeRenames(pkgConfig *config.PackageConfig) map[string]string {
 	}
 
 	return map[string]string{from: to}
+}
+
+// methodRenames lists the query methods that have a name of their own, so a template that
+// writes "Get" + the field name for each of them still gives them the configured names.
+// A method with the default name needs none.
+func methodRenames(queries []lang.GoMethod) []codegen.MethodRename {
+	var out []codegen.MethodRename
+
+	for _, m := range queries {
+		if m.ResponseObjectType == "" || m.MethodName == "Get"+lang.UpperFirst(m.Name) && m.ContextMethodName == m.MethodName+"WithContext" && m.QueryConstName == "get"+m.Name+"Query" {
+			continue
+		}
+
+		out = append(out, codegen.MethodRename{Response: m.ResponseObjectType, Method: m.MethodName, ContextMethod: m.ContextMethodName, Const: m.QueryConstName})
+	}
+
+	return out
 }
 
 // typeStandIns lists the identifiers the templates print for the return types of the

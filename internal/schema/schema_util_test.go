@@ -5,12 +5,14 @@ package schema
 
 import (
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/newrelic/tutone/internal/config"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/newrelic/tutone/internal/config"
 )
 
 func TestMutationInMutations(t *testing.T) {
@@ -158,4 +160,148 @@ func TestExpandTypes(t *testing.T) {
 
 		assert.Equal(t, tc.ExpectedNames, names)
 	}
+}
+
+// unresolvedSchema has the mutation fields and the query path of the packages below, and
+// leaves out the types some of them need.
+func unresolvedSchema() *Schema {
+	scalar := func(name string) TypeRef { return TypeRef{Kind: KindScalar, Name: name} }
+	obj := func(name string) TypeRef { return TypeRef{Kind: KindObject, Name: name} }
+	input := func(name string) TypeRef { return TypeRef{Kind: KindInputObject, Name: name} }
+	nonNull := func(r TypeRef) TypeRef { return TypeRef{Kind: KindNonNull, OfType: &r} }
+
+	return &Schema{
+		MutationType: &Type{Name: "RootMutationType", Kind: KindObject, Fields: []Field{
+			{Name: "widgetCreate", Type: obj("WidgetResult"), Args: []Field{{Name: "widget", Type: nonNull(input("WidgetInput"))}}},
+			// The result and the input types are not in the schema.
+			{Name: "gadgetCreate", Type: obj("GadgetResult"), Args: []Field{{Name: "gadget", Type: nonNull(input("GadgetInput"))}}},
+			// A name that only starts with a configured one.
+			{Name: "gadgetCreateKpi", Type: obj("GadgetKpi")},
+		}},
+		Types: []*Type{
+			{Name: "RootQueryType", Kind: KindObject, Fields: []Field{{Name: "actor", Type: obj("Actor")}}},
+			{Name: "Actor", Kind: KindObject, Fields: []Field{{Name: "widgets", Type: scalar("String")}}},
+			{Name: "WidgetResult", Kind: KindObject, Fields: []Field{{Name: "id", Type: scalar("ID")}}},
+			{Name: "WidgetInput", Kind: KindInputObject},
+			{Name: "ID", Kind: KindScalar},
+			{Name: "String", Kind: KindScalar},
+		},
+	}
+}
+
+func unresolvedPackage() *config.PackageConfig {
+	return &config.PackageConfig{
+		Name:      "demo",
+		Mutations: []config.MutationConfig{{Name: "widgetCreate"}, {Name: "gadgetCreate"}},
+		Queries: []config.Query{
+			{Path: []string{"actor"}, Endpoints: []config.EndpointConfig{{Name: "widgets"}}},
+			{Path: []string{"actor", "account", "gone"}, Endpoints: []config.EndpointConfig{{Name: "records", MethodName: "ListRecords"}}},
+		},
+	}
+}
+
+func TestUnresolvedOperations(t *testing.T) {
+	t.Parallel()
+
+	got := UnresolvedOperations(unresolvedSchema(), unresolvedPackage())
+
+	if assert.Len(t, got, 2) {
+		assert.Equal(t, UnresolvedOperation{
+			Kind: "mutation", Name: "gadgetCreate", MethodName: "GadgetCreate", ContextMethodName: "GadgetCreateWithContext",
+			Missing: []string{"GadgetResult", "GadgetInput"},
+		}, got[0])
+		assert.Equal(t, "mutation:gadgetCreate", got[0].Key())
+
+		assert.Equal(t, UnresolvedOperation{
+			Kind: "endpoint", Name: "records", MethodName: "ListRecords", ContextMethodName: "ListRecordsWithContext",
+			Missing: []string{"path actor.account.gone"},
+		}, got[1])
+	}
+}
+
+func TestUnresolvedOperations_KeepExistingIsLeftOut(t *testing.T) {
+	t.Parallel()
+
+	pkg := unresolvedPackage()
+	pkg.Mutations[1].KeepExisting = true
+	pkg.Queries[1].Endpoints[0].KeepExisting = true
+
+	assert.Empty(t, UnresolvedOperations(unresolvedSchema(), pkg))
+}
+
+// logged runs fn and returns the messages of each level it logged.
+func logged(fn func()) map[log.Level][]string {
+	hook := test.NewGlobal()
+	defer hook.Reset()
+
+	level := log.GetLevel()
+	log.SetLevel(log.DebugLevel)
+
+	defer log.SetLevel(level)
+
+	fn()
+
+	out := map[log.Level][]string{}
+	for _, e := range hook.AllEntries() {
+		out[e.Level] = append(out[e.Level], e.Message)
+	}
+
+	return out
+}
+
+func TestExpandTypes_UnresolvedOperationOfTheExistingCodeIsAWarning(t *testing.T) {
+	// Not parallel: it reads what the global logger wrote.
+	pkg := unresolvedPackage()
+	pkg.KeptOperations = []string{"mutation:gadgetCreate"}
+
+	out := logged(func() {
+		_, err := ExpandTypes(unresolvedSchema(), pkg)
+		assert.NoError(t, err)
+	})
+
+	assert.NotEmpty(t, out[log.WarnLevel])
+	assert.Contains(t, out[log.WarnLevel][0], "kept as it is")
+
+	for _, m := range out[log.ErrorLevel] {
+		assert.NotContains(t, m, "gadget")
+		assert.NotContains(t, m, "Gadget")
+	}
+}
+
+func TestExpandTypes_UnresolvedNewOperationIsAnError(t *testing.T) {
+	// Not parallel: it reads what the global logger wrote.
+	out := logged(func() {
+		_, err := ExpandTypes(unresolvedSchema(), unresolvedPackage())
+		assert.NoError(t, err)
+	})
+
+	if assert.NotEmpty(t, out[log.ErrorLevel]) {
+		assert.Contains(t, out[log.ErrorLevel][0], "GadgetResult")
+	}
+}
+
+func TestExpandTypes_MutationThePackageDoesNotGenerateIsAWarning(t *testing.T) {
+	// Not parallel: it reads what the global logger wrote.
+	pkg := unresolvedPackage()
+	pkg.Mutations = []config.MutationConfig{{Name: "widgetCreate"}, {Name: "gadgetCreate"}}
+
+	out := logged(func() {
+		_, err := ExpandTypes(unresolvedSchema(), pkg)
+		assert.NoError(t, err)
+	})
+
+	// gadgetCreateKpi only starts with a configured name: its missing type is no error.
+	for _, m := range out[log.ErrorLevel] {
+		assert.NotContains(t, m, "GadgetKpi")
+	}
+
+	found := false
+
+	for _, m := range out[log.WarnLevel] {
+		if strings.Contains(m, "GadgetKpi") {
+			found = true
+		}
+	}
+
+	assert.True(t, found, "a warning names the type of the mutation the package does not generate")
 }

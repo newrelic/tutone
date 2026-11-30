@@ -3,11 +3,10 @@ package lang
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/newrelic/tutone/internal/config"
 	"github.com/newrelic/tutone/internal/schema"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMergeStructsByName(t *testing.T) {
@@ -624,4 +623,46 @@ func TestKeptNames(t *testing.T) {
 
 	assert.Nil(t, KeptNames(&config.PackageConfig{Types: []config.TypeConfig{{Name: "Alpha"}}}, expanded))
 	assert.Nil(t, KeptNames(pkg, nil))
+}
+
+func TestEndpointRenameArguments(t *testing.T) {
+	t.Parallel()
+
+	field := schema.Field{
+		Name: "entitySearch",
+		Type: schema.TypeRef{Kind: schema.KindScalar, Name: "String"},
+		Args: []schema.Field{
+			{Name: "cursor", Type: schema.TypeRef{Kind: schema.KindScalar, Name: "String"}},
+		},
+	}
+
+	endpoint := config.EndpointConfig{Name: "entitySearch", RenameArguments: map[string]string{"cursor": "after"}}
+	require.NoError(t, checkEndpointArguments(endpoint, field))
+
+	method := goMethodForField(field, &config.PackageConfig{}, nil, methodArgOptions{Rename: endpoint.RenameArguments})
+	require.Len(t, method.Signature.Input, 1)
+	assert.Equal(t, "after", method.Signature.Input[0].Name)
+	assert.Equal(t, "cursor", method.QueryVars[0].Key, "the variable keeps the GraphQL name")
+	assert.Equal(t, "after", method.QueryVars[0].Value)
+
+	err := checkEndpointArguments(config.EndpointConfig{Name: "entitySearch", RenameArguments: map[string]string{"cursr": "after"}}, field)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"cursr"`)
+}
+
+func TestCheckEndpointArguments_ListOfNonNullIsOptional(t *testing.T) {
+	t.Parallel()
+
+	item := schema.TypeRef{Kind: schema.KindInputObject, Name: "SortInput"}
+	nonNullItem := schema.TypeRef{Kind: schema.KindNonNull, OfType: &item}
+	optionalList := schema.TypeRef{Kind: schema.KindList, OfType: &nonNullItem}
+	requiredList := schema.TypeRef{Kind: schema.KindNonNull, OfType: &optionalList}
+
+	field := schema.Field{Name: "organizations", Args: []schema.Field{
+		{Name: "sort", Type: optionalList},
+		{Name: "must", Type: requiredList},
+	}}
+
+	require.NoError(t, checkEndpointArguments(config.EndpointConfig{Name: "organizations", ExcludeArguments: []string{"sort"}}, field))
+	require.Error(t, checkEndpointArguments(config.EndpointConfig{Name: "organizations", ExcludeArguments: []string{"must"}}, field))
 }

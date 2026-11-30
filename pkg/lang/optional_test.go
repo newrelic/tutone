@@ -3,11 +3,10 @@ package lang
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/newrelic/tutone/internal/config"
 	"github.com/newrelic/tutone/internal/schema"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func optionalField() schema.Field {
@@ -229,4 +228,71 @@ func TestNarrowedInterfaces(t *testing.T) {
 	assert.Equal(t, []string{"EntityManagementEntity"}, NarrowedInterfaces(pkg, &expanded), "interfaces only, and only those narrowed")
 	assert.Empty(t, NarrowedInterfaces(pkg, nil))
 	assert.Empty(t, NarrowedInterfaces(&config.PackageConfig{}, &expanded))
+}
+
+func TestGetStructField_OptionalInputPointers(t *testing.T) {
+	t.Parallel()
+
+	ref := func(kind schema.Kind, name string) schema.TypeRef { return schema.TypeRef{Kind: kind, Name: name} }
+	wrap := func(kind schema.Kind, of schema.TypeRef) schema.TypeRef {
+		return schema.TypeRef{Kind: kind, OfType: &of}
+	}
+
+	link := ref(schema.KindInputObject, "WidgetLinkInput")
+	scalar := ref(schema.KindScalar, "String")
+
+	input := &schema.Type{Name: "WidgetInput", Kind: schema.KindInputObject}
+	output := &schema.Type{Name: "Widget", Kind: schema.KindObject}
+
+	on := &config.PackageConfig{}
+	off := false
+	disabled := &config.PackageConfig{OptionalInputPointers: &off}
+	fieldCfg := func(fc config.FieldConfig) *config.PackageConfig {
+		return &config.PackageConfig{Types: []config.TypeConfig{{Name: "WidgetInput", Fields: []config.FieldConfig{fc}}}}
+	}
+	pointerFalse, pointerTrue := false, true
+
+	cases := map[string]struct {
+		field      schema.Field
+		pkg        *config.PackageConfig
+		parent     *schema.Type
+		wantType   string
+		wantTagsIn string
+	}{
+		"nullable input object is a pointer": {
+			schema.Field{Name: "link", Type: link}, on, input, "*WidgetLinkInput", `json:"link,omitempty"`},
+		"required input object stays a value": {
+			schema.Field{Name: "link", Type: wrap(schema.KindNonNull, link)}, on, input, "WidgetLinkInput", `json:"link,omitempty"`},
+		"list of input objects stays a slice": {
+			schema.Field{Name: "links", Type: wrap(schema.KindList, wrap(schema.KindNonNull, link))}, on, input, "[]WidgetLinkInput", `json:"links,omitempty"`},
+		"required list of input objects stays a slice": {
+			schema.Field{Name: "links", Type: wrap(schema.KindNonNull, wrap(schema.KindList, link))}, on, input, "[]WidgetLinkInput", `json:"links,omitempty"`},
+		"nullable scalar stays a value": {
+			schema.Field{Name: "title", Type: scalar}, on, input, "string", `json:"title,omitempty"`},
+		"field of an output type is not touched": {
+			schema.Field{Name: "link", Type: link}, on, output, "WidgetLinkInput", `json:"link,omitempty"`},
+		"option off changes nothing": {
+			schema.Field{Name: "link", Type: link}, disabled, input, "WidgetLinkInput", `json:"link,omitempty"`},
+		"field pointer false wins": {
+			schema.Field{Name: "link", Type: link}, fieldCfg(config.FieldConfig{Name: "link", Pointer: &pointerFalse}), input, "WidgetLinkInput", `json:"link,omitempty"`},
+		"field go_type wins": {
+			schema.Field{Name: "link", Type: link}, fieldCfg(config.FieldConfig{Name: "link", GoType: "map[string]string"}), input, "map[string]string", `json:"link,omitempty"`},
+		"field pointer true is not doubled": {
+			schema.Field{Name: "link", Type: link}, fieldCfg(config.FieldConfig{Name: "link", Pointer: &pointerTrue}), input, "*WidgetLinkInput", `json:"link,omitempty"`},
+		"type override to a map stays": {
+			schema.Field{Name: "link", Type: link}, &config.PackageConfig{Types: []config.TypeConfig{{Name: "WidgetLinkInput", FieldTypeOverride: "map[string]interface{}"}}}, input, "map[string]interface{}", `json:"link,omitempty"`},
+	}
+
+	for name, tc := range cases {
+		tc := tc
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := getStructField(tc.field, tc.pkg, tc.parent)
+
+			assert.Equal(t, tc.wantType, got.Type)
+			assert.Contains(t, got.Tags, tc.wantTagsIn)
+		})
+	}
 }
