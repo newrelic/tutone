@@ -874,3 +874,21 @@ func TestLooksLikeGraphQL(t *testing.T) {
 	assert.False(t, looksLikeGraphQL(""))
 	assert.False(t, looksLikeGraphQL("hello"))
 }
+
+func TestDocumentAliases(t *testing.T) {
+	t.Parallel()
+
+	src := "package p\n\nconst q = `query($guid: EntityGuid!) {\n\tactor {\n\t\tentity(guid: $guid) {\n\t\t\tname\n\t\t\t... on Fleet {\n\t\t\t\tkind: managedEntityType\n\t\t\t}\n\t\t\t... {\n\t\t\t\tplain: other\n\t\t\t}\n\t\t\tsub {\n\t\t\t\tdeep: field\n\t\t\t}\n\t\t}\n\t}\n}`\n\n" +
+		"const m = `mutation {\n\tresult: doIt {\n\t\tid\n\t}\n}`\n\n" +
+		"const f = `fragment F on Thing { alias: field }\nquery { x { ...F } }`\n\n" +
+		"const notGraphQL = `select a: b from c`\n"
+
+	got := DocumentAliases(map[string][]byte{"a.go": []byte(src), "broken.go": []byte("package")})
+
+	assert.Equal(t, []DocumentAlias{
+		{Type: "Fleet", Alias: "kind", Field: "managedEntityType"},
+		{Type: "", Alias: "plain", Field: "other"},
+		{Type: "", Alias: "deep", Field: "field"},
+		{Type: "Thing", Alias: "alias", Field: "field"},
+	}, got, "the alias of a mutation's own root field is not a field of a type")
+}

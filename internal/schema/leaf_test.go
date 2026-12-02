@@ -133,6 +133,22 @@ func TestSchema_GetQueryStringForMutation_ShapeFollowsArgumentsAndReturnType(t *
 	}
 }
 
+func TestSchema_GetQueryStringForMutationAs_ReturnsTheResultUnderTheAlias(t *testing.T) {
+	t.Parallel()
+
+	s := leafSchema()
+	id := wrap(KindNonNull, ref(KindScalar, "ID"))
+	cfg := func(m Field) config.MutationConfig { return config.MutationConfig{Name: m.Name, MaxQueryFieldDepth: 1} }
+
+	object := Field{Name: "thingCreate", Type: ref(KindObject, "Payload"), Args: []Field{{Name: "id", Type: id}}}
+	assert.Equal(t, "mutation(\n\t$id: ID!,\n) { thingCreateMore: thingCreate(\n\tid: $id,\n) {\n\tid\n} }", s.GetQueryStringForMutationAs(&object, cfg(object), "thingCreateMore"))
+
+	scalar := Field{Name: "thingPing", Type: ref(KindScalar, "String")}
+	assert.Equal(t, "mutation { ping: thingPing }", s.GetQueryStringForMutationAs(&scalar, cfg(scalar), "ping"))
+
+	assert.Equal(t, s.GetQueryStringForMutation(&object, cfg(object)), s.GetQueryStringForMutationAs(&object, cfg(object), ""), "no alias writes none")
+}
+
 func TestSchema_GetQueryStringForEndpoint_ScalarAndEnumEndpointsHaveNoSelection(t *testing.T) {
 	t.Parallel()
 

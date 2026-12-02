@@ -9,6 +9,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,9 @@ type derivation struct {
 	keep codegen.Review
 	// updateExisting names the methods whose signature a change is wanted for.
 	updateExisting map[string]bool
+	// accepted names, as Type.Field, the changes the schema made to the existing types that
+	// the package accepts (accept_type_changes).
+	accepted map[string]bool
 }
 
 // generateDerived regenerates a package whose files already exist so that its hand
@@ -101,7 +105,10 @@ func generateDerived(pkg config.PackageConfig, cfg *config.Config, s *schema.Sch
 		p.KeptReasons = d.keep.Reasons
 	}
 
+	review.Accept(d.accepted)
+
 	p.ChangedExisting = append([]codegen.ChangedDecl{}, review.ChangedExisting...)
+	p.AcceptedChanges = append([]codegen.ChangedDecl{}, review.AcceptedChanges...)
 	p.DroppedUnusedTypes = dropped
 	p.CarriedComments = carried
 	p.LostComments = lost
@@ -172,6 +179,10 @@ func derivePackage(base config.PackageConfig, cfg *config.Config, s *schema.Sche
 	// Its warnings are for the user, whatever the passes are told to log.
 	log.SetLevel(level)
 
+	if added := addAdditionalArgumentsMethods(&pkg, s, existing); len(added) > 0 {
+		derived["additional_arguments_methods"] = added
+	}
+
 	err = checkOperationsGenerate(&pkg, s, existing)
 
 	quiet()
@@ -180,17 +191,31 @@ func derivePackage(base config.PackageConfig, cfg *config.Config, s *schema.Sche
 		return nil, err
 	}
 
-	pass1, err := runPass(pkg, cfg, s, dir)
+	// The aliases it chooses are for the documents it writes, not for the shapes of the
+	// existing types it is compared with.
+	first := pkg
+	first.NoAutoFieldAliases = true
+
+	pass1, err := runPass(first, cfg, s, dir)
 	if err != nil {
 		return nil, err
 	}
 
 	var notes []string
 
+	accepted := map[string]bool{}
+
 	if typesFile := typesFileName(cfg); pkg.HasGenerator("typegen") && existing[typesFile] != nil && pass1[typesFile] != nil {
-		overlay, err := codegen.DeriveTypeOverlay(existing[typesFile], pass1[typesFile])
+		overlay, err := codegen.DeriveTypeOverlayWith(existing[typesFile], pass1[typesFile], codegen.TypeOverlayOptions{
+			Aliases:           codegen.DocumentAliases(existing),
+			AcceptTypeChanges: pkg.AcceptTypeChanges,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("package %s: deriving types: %w", base.Name, err)
+		}
+
+		for _, name := range overlay.Accepted {
+			accepted[name] = true
 		}
 
 		for _, goName := range overlay.ResolveTypeNames(graphQLNameLookup(s)) {
@@ -317,6 +342,19 @@ func derivePackage(base config.PackageConfig, cfg *config.Config, s *schema.Sche
 		}
 	}
 
+	// An operation that sets update_existing is generated again whole: the method, its
+	// WithContext variant and its document, which has to declare every variable the method
+	// sends. Nothing of it is kept as a hand edit.
+	review.Keep = slices.DeleteFunc(review.Keep, func(name string) bool {
+		if !updateExisting[name] {
+			return false
+		}
+
+		delete(review.Reasons, name)
+
+		return true
+	})
+
 	// A struct that hand-written code builds without field names keeps its fields.
 	positional, err := keepPositionalLiterals(dir, pkg.GetGoPackageName(), existing, pass2, &review)
 	if err != nil {
@@ -352,7 +390,7 @@ func derivePackage(base config.PackageConfig, cfg *config.Config, s *schema.Sche
 		derived["kept_operations"] = ks
 	}
 
-	return &derivation{pkg: final, derived: derived, keep: review, updateExisting: updateExisting}, nil
+	return &derivation{pkg: final, derived: derived, keep: review, updateExisting: updateExisting, accepted: accepted}, nil
 }
 
 // deriveEndpointNames names the endpoints of pkg that share a method name with another
@@ -384,6 +422,129 @@ func deriveEndpointNames(pkg *config.PackageConfig, existing map[string][]byte) 
 	}
 
 	return out, nil
+}
+
+// addAdditionalArgumentsMethods makes pkg generate, for each operation that sets
+// additional_arguments_method, the second method that takes every argument of the schema
+// (see config.MutationConfig.AdditionalArgumentsMethod), and returns the report's account
+// of the methods it adds. It runs after the endpoints have their method names. A mutation
+// gets the settings its fields are generated with, an endpoint a sibling endpoint of the
+// name of its method plus config.AdditionalArgumentsSuffix, so that the operation itself
+// is generated, and kept, as it would be without the key. An operation the package has no
+// method for yet is a warning. A second method the package already declares in a hand-written
+// file gets nothing, so no name is declared twice. One that only generator output declares
+// (a file marked Code generated ... DO NOT EDIT, from an earlier run) is generated again from
+// the schema, so that it takes the arguments the schema has gained since: for a mutation it is
+// listed in AdditionalMethod.Regenerated, for an endpoint its entry sets update_existing, and
+// the review does not count it as a changed or kept declaration of the existing code.
+func addAdditionalArgumentsMethods(pkg *config.PackageConfig, s *schema.Schema, existing map[string][]byte) []map[string]any {
+	var out []map[string]any
+
+	pkg.CloneQueries()
+	pkg.Mutations = slices.Clone(pkg.Mutations)
+
+	entry := log.WithField("package", pkg.Name)
+
+	for i := range pkg.Mutations {
+		m := &pkg.Mutations[i]
+		if !m.AdditionalArgumentsMethod || m.UpdateExisting || m.KeepExisting {
+			continue
+		}
+
+		var fields, regenerated []string
+
+		for _, f := range s.LookupMutationsByPattern(m.Name) {
+			sibling := f.Name + config.AdditionalArgumentsSuffix
+
+			switch {
+			case pkg.KeepsOperation("mutation:" + f.Name):
+				entry.WithField("mutation", f.Name).Warn("additional_arguments_method has no effect: the operation's existing code is kept as it is")
+			case !existingHasMutation(existing, f.Name):
+				entry.WithField("mutation", f.Name).Warn("additional_arguments_method is ignored: the package has no method for this mutation yet, so the normal method is generated")
+			case declaredByHand(existing, func(src []byte) bool { return codegen.HasMutationMethod(src, sibling) }):
+				entry.WithField("mutation", f.Name).Warnf("the package declares %s in a hand-written file, so it is kept as it is and nothing is generated for it: an argument the schema added since is not in it", lang.UpperFirst(sibling))
+			default:
+				fields = append(fields, f.Name)
+				report := map[string]any{"mutation": f.Name, "method": lang.UpperFirst(sibling)}
+
+				if existingHasMutation(existing, sibling) {
+					regenerated = append(regenerated, f.Name)
+					report["regenerated"] = true
+				}
+
+				out = append(out, report)
+			}
+		}
+
+		if len(fields) > 0 {
+			m.AdditionalMethod = &config.AdditionalArgumentsMethod{
+				Fields:           fields,
+				Regenerated:      regenerated,
+				ExcludeArguments: slices.Clone(m.ExcludeArguments),
+				RenameArguments:  maps.Clone(m.RenameArguments),
+				ArgumentGoTypes:  maps.Clone(m.ArgumentGoTypes),
+			}
+		}
+	}
+
+	for qi := range pkg.Queries {
+		q := &pkg.Queries[qi]
+
+		var added []config.EndpointConfig
+
+		for _, e := range q.Endpoints {
+			if !e.AdditionalArgumentsMethod || e.UpdateExisting || e.KeepExisting {
+				continue
+			}
+
+			method, ctxMethod := e.MethodNames()
+			sibling := e.AdditionalArgumentsEndpoint()
+			siblingMethod, siblingCtx := sibling.MethodNames()
+
+			switch {
+			case pkg.KeepsOperation("endpoint:" + e.Name):
+				entry.WithField("endpoint", e.Name).Warn("additional_arguments_method has no effect: the operation's existing code is kept as it is")
+			case !existingHasMethod(existing, method, ctxMethod):
+				entry.WithFields(log.Fields{"endpoint": e.Name, "method": method}).Warn("additional_arguments_method is ignored: the package has no method for this endpoint yet, so the normal method is generated")
+			case declaredByHand(existing, func(src []byte) bool { return methodDeclared(src, siblingMethod, siblingCtx) }):
+				entry.WithField("endpoint", e.Name).Warnf("the package declares %s in a hand-written file, so it is kept as it is and nothing is generated for it: an argument the schema added since is not in it", siblingMethod)
+			default:
+				report := map[string]any{"path": q.Path, "endpoint": e.Name, "method": siblingMethod}
+
+				// Generated again whole, so no signature is derived from the existing one.
+				if existingHasMethod(existing, siblingMethod, siblingCtx) {
+					sibling.UpdateExisting = true
+					report["regenerated"] = true
+				}
+
+				added = append(added, sibling)
+				out = append(out, report)
+			}
+		}
+
+		q.Endpoints = append(q.Endpoints, added...)
+	}
+
+	return out
+}
+
+// declaredByHand reports whether a file of existing that is not generator output (no
+// "Code generated ... DO NOT EDIT" comment before the package clause) has what has finds.
+func declaredByHand(existing map[string][]byte, has func(src []byte) bool) bool {
+	for file, src := range existing {
+		if strings.HasSuffix(file, ".go") && has(src) && !codegen.IsGeneratedSource(src) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// methodDeclared reports whether the source declares the method or its WithContext variant.
+func methodDeclared(src []byte, method, ctxMethod string) bool {
+	_, ok, err := codegen.MethodDeclarations(src, method, ctxMethod)
+
+	return err == nil && ok
 }
 
 // keepPositionalLiterals adds to review.Keep each struct type that the generated code gives
@@ -972,6 +1133,11 @@ type PackageReport struct {
 	// ChangedExisting lists the exported declarations of the existing code that the
 	// generated code declares differently or no longer.
 	ChangedExisting []codegen.ChangedDecl `json:"changed_existing"`
+	// AcceptedChanges lists the changes the schema made to the existing types that the
+	// package accepts (accept_type_changes): the declarations are generated from the schema
+	// and code that uses them has to be updated. Each is a changed declaration as in
+	// ChangedExisting.
+	AcceptedChanges []codegen.ChangedDecl `json:"accepted_changes"`
 	// DroppedUnusedTypes are the unexported types the generation wrote and removed again
 	// because nothing in the package uses them.
 	DroppedUnusedTypes []string `json:"dropped_unused_types,omitempty"`
@@ -1006,7 +1172,7 @@ type Report map[string]*PackageReport
 func (r Report) Package(name string) *PackageReport {
 	p, ok := r[name]
 	if !ok {
-		p = &PackageReport{Kept: []string{}, ChangedExisting: []codegen.ChangedDecl{}, CarriedComments: []CommentReport{}, LostComments: []LostCommentReport{}}
+		p = &PackageReport{Kept: []string{}, ChangedExisting: []codegen.ChangedDecl{}, AcceptedChanges: []codegen.ChangedDecl{}, CarriedComments: []CommentReport{}, LostComments: []LostCommentReport{}}
 		r[name] = p
 	}
 

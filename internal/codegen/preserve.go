@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -407,6 +408,24 @@ type Review struct {
 	// ChangedExisting lists the exported declarations whose signature, struct field
 	// types or json tags differ in the generated code, sorted by name.
 	ChangedExisting []ChangedDecl
+	// AcceptedChanges lists the declarations of ChangedExisting that Accept moved: changes
+	// the package accepted, see config.PackageConfig.AcceptTypeChanges. They are sorted by name.
+	AcceptedChanges []ChangedDecl
+}
+
+// Accept moves the entries of ChangedExisting named in accepted to AcceptedChanges.
+func (r *Review) Accept(accepted map[string]bool) {
+	var kept []ChangedDecl
+
+	for _, c := range r.ChangedExisting {
+		if accepted[c.Name] {
+			r.AcceptedChanges = append(r.AcceptedChanges, c)
+		} else {
+			kept = append(kept, c)
+		}
+	}
+
+	r.ChangedExisting = kept
 }
 
 // ReviewExisting compares the existing source of a package with the source the
@@ -472,6 +491,10 @@ func ReviewExisting(existing, final map[string][]byte, updateExisting map[string
 type reviewSet struct {
 	files []*reviewFile
 	decls map[string]reviewDecl
+	// known holds, for each struct type the side declares, the names in its json tags. A
+	// document that leaves out a field its package's types already have was narrowed by
+	// hand, where one that lacks a field no type has yet only predates the schema adding it.
+	known fieldSets
 }
 
 type reviewFile struct {
@@ -483,6 +506,7 @@ type reviewFile struct {
 // can change without changing what the generator would produce for the schema.
 type reviewDecl struct {
 	file    *reviewFile
+	set     *reviewSet
 	display string
 	fn      *ast.FuncDecl
 	// value is the const or var spec and name the identifier of it this is.
@@ -525,8 +549,14 @@ func parseReviewSet(src map[string][]byte, what string) (*reviewSet, error) {
 					display = receiverName(v.Recv.List[0].Type) + "." + v.Name.Name
 				}
 
-				set.decls[funcKey(v)] = reviewDecl{file: rf, display: display, fn: v}
+				set.decls[funcKey(v)] = reviewDecl{file: rf, set: set, display: display, fn: v}
 			case *ast.GenDecl:
+				if v.Tok == token.TYPE {
+					set.known = append(set.known, structJSONFields(v)...)
+
+					continue
+				}
+
 				if v.Tok != token.CONST && v.Tok != token.VAR {
 					continue
 				}
@@ -542,7 +572,7 @@ func parseReviewSet(src map[string][]byte, what string) (*reviewSet, error) {
 							continue
 						}
 
-						set.decls["id:"+n.Name] = reviewDecl{file: rf, display: n.Name, value: vs, index: i}
+						set.decls["id:"+n.Name] = reviewDecl{file: rf, set: set, display: n.Name, value: vs, index: i}
 					}
 				}
 			}
@@ -600,13 +630,69 @@ func (d reviewDecl) documentHandEdits(g reviewDecl) []string {
 		return []string{"the generator writes no document"}
 	}
 
-	return compareDocuments(es, gs)
+	return compareDocumentsKnown(es, gs, d.known())
+}
+
+// known is the struct fields of the side d was read from, nil when there is none.
+func (d reviewDecl) known() fieldSets {
+	if d.set == nil {
+		return nil
+	}
+
+	return d.set.known
+}
+
+// structJSONFields returns the json field names of each struct type the declaration declares.
+func structJSONFields(d *ast.GenDecl) fieldSets {
+	var out fieldSets
+
+	for _, spec := range d.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			continue
+		}
+
+		names := map[string]bool{}
+
+		for _, f := range st.Fields.List {
+			if f.Tag == nil {
+				continue
+			}
+
+			tag, err := strconv.Unquote(f.Tag.Value)
+			if err != nil {
+				continue
+			}
+
+			name, _, _ := strings.Cut(reflect.StructTag(tag).Get("json"), ",")
+			if name != "" && name != "-" {
+				names[name] = true
+			}
+		}
+
+		if len(names) > 0 {
+			out = append(out, names)
+		}
+	}
+
+	return out
 }
 
 // compareDocuments returns what the existing document has that the generated one
 // would not. A document that does not parse cannot be compared, and is reported
 // unless it is the generator's text to the letter.
 func compareDocuments(existing, generated string) []string {
+	return compareDocumentsKnown(existing, generated, nil)
+}
+
+// compareDocumentsKnown is compareDocuments that also reports, given the struct fields of
+// the existing package, the fields a selection leaves out by hand. See fieldSets.
+func compareDocumentsKnown(existing, generated string, known fieldSets) []string {
 	ed, err := parseGraphQL(existing)
 	if err != nil {
 		if strings.TrimSpace(existing) == strings.TrimSpace(generated) {
@@ -623,7 +709,7 @@ func compareDocuments(existing, generated string) []string {
 		return []string{"the generator's document does not parse"}
 	}
 
-	return graphQLHandEdits(ed, gd)
+	return graphQLHandEditsKnown(ed, gd, known)
 }
 
 // bodyHandEdits compares function bodies outside their GraphQL documents. A
@@ -664,7 +750,7 @@ func (d reviewDecl) bodyHandEdits(g reviewDecl) []string {
 
 	if e.text == gen.text {
 		for i := range e.docs {
-			out = append(out, compareDocuments(e.docs[i], gen.docs[i])...)
+			out = append(out, compareDocumentsKnown(e.docs[i], gen.docs[i], d.known())...)
 		}
 	}
 
@@ -1133,7 +1219,7 @@ func sortedKeys[V any](m map[string]V) []string {
 //
 // DO NOT, WARNING and IMPORTANT count in upper case only, as schema descriptions use the
 // lower-case words ("do not use", "warning threshold") all the time; the others count in any case.
-var guardCommentRe = regexp.MustCompile(`\b(DO NOT|WARNING|IMPORTANT)\b|(?i:\bnote:|\b(breaking change|manually|by hand|tutone)\b)`)
+var guardCommentRe = regexp.MustCompile(`\b(DO NOT|WARNING|IMPORTANT)\b|^Deprecated:|(?i:\bnote:|\b(breaking change|manually|by hand|tutone)\b)`)
 
 // generatedHeaderRe is the `Code generated ... DO NOT EDIT.` line, which is not a guard.
 var generatedHeaderRe = regexp.MustCompile(`(?i)code generated .*do not edit`)
@@ -1251,6 +1337,11 @@ func CarryGuardComments(generated, existing []byte) ([]byte, []CarriedComment, [
 		}
 
 		for _, b := range inDoc {
+			if strings.HasPrefix(normalizeComment(b[0]), "Deprecated:") && (gs.doc != nil || len(docLines) > 0) {
+				// Go tools read a deprecation notice only as a paragraph of its own.
+				docLines = append(docLines, "//")
+			}
+
 			docLines = append(docLines, b...)
 			carriedBlock = append(carriedBlock, CarriedComment{Where: oldSite.where, Text: strings.Join(b, "\n")})
 		}
@@ -1512,6 +1603,11 @@ func scanComments(fset *token.FileSet, file *ast.File, src []byte) *commentScan 
 
 	s.assign(top, file.Name.End(), token.Pos(file.End()), "the file")
 
+	// The comment above the package clause: the generated header, and any note added below it.
+	if file.Doc != nil {
+		s.add("#file", "the file header", file.Doc, file.Package, file.Name.End(), true)
+	}
+
 	return s
 }
 
@@ -1749,18 +1845,30 @@ func hasGuard(lines []string) bool {
 	return false
 }
 
-// detachedGuards are the comment groups that stand apart from a site's doc comment and
-// hold a guard line.
+// detachedGuards are the comment groups that stand apart from a site's doc comment. The
+// generator writes none, so each was written by hand, guard or not: a rationale, or an
+// earlier version of the code commented out next to the one that replaced it.
 func (site *commentSite) detachedGuards() [][]string {
 	var out [][]string
 
 	for _, g := range site.detached {
-		if lines, ok := groupLines(g); ok && hasGuard(lines) {
+		if lines, ok := groupLines(g); ok && !allGeneratedHeader(lines) {
 			out = append(out, lines)
 		}
 	}
 
 	return out
+}
+
+// allGeneratedHeader reports whether every non-blank line is the `Code generated` header.
+func allGeneratedHeader(lines []string) bool {
+	for _, l := range lines {
+		if n := normalizeComment(l); n != "" && !generatedHeaderRe.MatchString(n) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // docGuards are the runs of the site's doc comment that hold a guard line and that have
@@ -1783,6 +1891,12 @@ func (site *commentSite) docGuards(have map[string]bool, genFirst string) [][]st
 // start of the comment begins at its first guard line: before that it is the old description.
 // If its first line is genFirst, the generated first line, with more written after it by
 // hand, the run is carried whole and that first line only from the added words.
+//
+// With have, the generated comment, a run also needs no guard line when it follows the
+// description: lines the generated comment has, or ones close to them (the schema rewording
+// its description a little), and then lines like none of them, which were added by hand.
+// When the old first line is like no generated line, the description was rewritten, and its
+// other lines cannot be told from hand-written ones, so only guard lines are carried.
 func runsNotIn(lines []string, have map[string]bool, genFirst string) [][]string {
 	var (
 		runs [][]string
@@ -1796,21 +1910,11 @@ func runsNotIn(lines []string, have map[string]bool, genFirst string) [][]string
 			cur = cur[:len(cur)-1]
 		}
 
-		if from == 0 {
-			first := normalizeComment(cur[0])
+		var handAdded bool
 
-			if rest, ok := strings.CutPrefix(first, genFirst); ok && genFirst != "" && strings.HasPrefix(rest, " ") {
-				// The description was continued by hand on its first line: carry the continuation.
-				cur[0] = "// " + strings.TrimSpace(rest)
-			} else {
-				// The first line is the old description: start at the first guard line.
-				for len(cur) > 0 && !isGuardLine(normalizeComment(cur[0])) {
-					cur = cur[1:]
-				}
-			}
-		}
+		cur, handAdded = trimRun(cur, from == 0, have, genFirst)
 
-		if hasGuard(cur) {
+		if len(cur) > 0 && (hasGuard(cur) || handAdded) {
 			runs = append(runs, cur)
 		}
 
@@ -1846,6 +1950,97 @@ func runsNotIn(lines []string, have map[string]bool, genFirst string) [][]string
 	}
 
 	return runs
+}
+
+// trimRun drops the lines of a run that are the old description rather than hand-written, and
+// reports whether what is left was added by hand after the description (and so is carried
+// without a guard line). atStart is whether the run begins the comment. See runsNotIn.
+func trimRun(cur []string, atStart bool, have map[string]bool, genFirst string) ([]string, bool) {
+	if !atStart {
+		if len(have) == 0 {
+			return cur, false
+		}
+
+		// After a line the generated comment has: lines unlike any of it are by hand.
+		for len(cur) > 0 && !isGuardLine(normalizeComment(cur[0])) && likeAny(normalizeComment(cur[0]), have) {
+			cur = cur[1:]
+		}
+
+		return cur, true
+	}
+
+	first := normalizeComment(cur[0])
+
+	if rest, ok := strings.CutPrefix(first, genFirst); ok && genFirst != "" && strings.HasPrefix(rest, " ") {
+		// The description was continued by hand on its first line: carry the continuation.
+		cur[0] = "// " + strings.TrimSpace(rest)
+
+		return cur, false
+	}
+
+	if len(have) > 0 && !isGuardLine(first) && likeAny(first, have) {
+		// The old description, reworded: what follows it unlike any generated line is by hand.
+		cur = cur[1:]
+		for len(cur) > 0 && (normalizeComment(cur[0]) == "" || likeAny(normalizeComment(cur[0]), have)) {
+			cur = cur[1:]
+		}
+
+		return cur, true
+	}
+
+	// The first line is the old description: start at the first guard line.
+	for len(cur) > 0 && !isGuardLine(normalizeComment(cur[0])) {
+		cur = cur[1:]
+	}
+
+	return cur, false
+}
+
+// likeAny reports whether line reads as a wording of one of the lines in have: one holds
+// the other, or most of their words are shared.
+func likeAny(line string, have map[string]bool) bool {
+	words := commentWords(line)
+	if len(words) == 0 {
+		return false
+	}
+
+	for h := range have {
+		if h == "" {
+			continue
+		}
+
+		if strings.Contains(h, line) || strings.Contains(line, h) {
+			return true
+		}
+
+		hw := commentWords(h)
+		shared := 0
+
+		for w := range words {
+			if hw[w] {
+				shared++
+			}
+		}
+
+		union := len(words) + len(hw) - shared
+		if union > 0 && shared*2 >= union {
+			return true
+		}
+	}
+
+	return false
+}
+
+func commentWords(s string) map[string]bool {
+	out := map[string]bool{}
+
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		out[w] = true
+	}
+
+	return out
 }
 
 func nextNonBlankNotIn(lines []string, have map[string]bool) bool {

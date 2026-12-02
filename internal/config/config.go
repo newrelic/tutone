@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -100,6 +101,17 @@ type PackageConfig struct {
 	// effect when the package's files already exist. Defaults to true.
 	DeriveFromExisting *bool `yaml:"derive_from_existing,omitempty"`
 
+	// AcceptTypeChanges accepts the changes the schema made to the types the package
+	// already has: a field that became a list or a single value, or took another scalar
+	// or named type. A field the schema dropped is not one of them: keep_removed_fields
+	// decides whether it is kept. A regeneration that derives from the existing code
+	// keeps a hand edit of a field, such as its pointer or its omitempty, and refuses a
+	// schema change to it: the change is reported as changed_existing. With this set,
+	// those fields are generated from the schema (with their pointer and omitempty), the
+	// rest of the type keeps what was derived, and the changes are reported as
+	// accepted_changes. They break code that uses the fields. Defaults to false.
+	AcceptTypeChanges bool `yaml:"accept_type_changes,omitempty"`
+
 	// Transient property which is set by using the --include-integration-test flag.
 	IncludeIntegrationTest bool
 
@@ -112,6 +124,23 @@ type PackageConfig struct {
 	// alone writes: the rewrites the package's options ask for (narrowed interfaces,
 	// leaving unset arguments out) are not made. It is never read from the config file.
 	TemplateOnly bool `yaml:"-"`
+
+	// AutoFieldAliases is set by a generation for the fields that need an alias in the
+	// package's documents and that no types entry gives one: the name of the GraphQL type
+	// to the field names to their alias. See FieldAlias. It is never read from the config
+	// file.
+	AutoFieldAliases map[string]map[string]string `yaml:"-"`
+
+	// NoAutoFieldAliases is set for the pass of a regeneration that shows what the generator
+	// writes for the schema alone, which leaves the choice of aliases (AutoFieldAliases) out. It
+	// is never read from the config file.
+	NoAutoFieldAliases bool `yaml:"-"`
+
+	// ExistingFieldNames is set by a generation that keeps the existing code: the struct
+	// fields the package already has, as the name of the GraphQL type to the field names
+	// that the struct decodes under their own name. Such a field is never given an alias by
+	// the generation, see FieldAlias. It is never read from the config file.
+	ExistingFieldNames map[string]map[string]bool `yaml:"-"`
 
 	// KeptOperations is set by a regeneration that derives from the existing code: the
 	// operations the package already has, as "mutation:<field>" or "endpoint:<name>", whose
@@ -282,6 +311,43 @@ type MutationConfig struct {
 	// regenerating keeps the existing parameters: arguments the method lacks are left
 	// out, and the Go types and names it uses are kept (see DeriveOperationOverlay).
 	UpdateExisting bool `yaml:"update_existing,omitempty"`
+	// AdditionalArgumentsMethod is for a mutation the package already has a method for,
+	// when the schema has since gained arguments. The method stays exactly as it is, and
+	// a second method, <Method>WithAdditionalArguments with its WithContext variant and
+	// its own document, takes every argument of the schema (see AdditionalArgumentsSuffix).
+	// An optional argument is a pointer, or a slice for a list, and is not sent when
+	// unset, as with include_optional_arguments; exclude_arguments, rename_arguments and
+	// argument_go_types set here apply to it too. A second method that generator output
+	// (a file marked Code generated ... DO NOT EDIT) already declares is generated again
+	// from the schema each run; one in a hand-written file is kept as it is and nothing
+	// is generated for it. The key is ignored, with a warning, for a mutation the package
+	// has no method for yet, or together with update_existing or keep_existing.
+	AdditionalArgumentsMethod bool `yaml:"additional_arguments_method,omitempty"`
+	// AdditionalMethod is set by a regeneration for the mutation fields that get the
+	// method of AdditionalArgumentsMethod, with the settings the entry has before
+	// anything derived from the existing code is laid under them. It is never read from
+	// the config file.
+	AdditionalMethod *AdditionalArgumentsMethod `yaml:"-"`
+}
+
+// AdditionalArgumentsSuffix is what a method with the additional arguments of an operation
+// has after the name of the method the package already has, e.g.
+// GetManagedAccountsWithAdditionalArguments next to GetManagedAccounts.
+const AdditionalArgumentsSuffix = "WithAdditionalArguments"
+
+// AdditionalArgumentsMethod is what generates the second method of a mutation that sets
+// additional_arguments_method: the fields it is for and the argument settings the entry
+// itself gave.
+type AdditionalArgumentsMethod struct {
+	// Fields are the names of the schema fields that get the method.
+	Fields []string
+	// Regenerated are the Fields whose method the package already declares in generator
+	// output, which is generated again from the schema, so that it takes the arguments the
+	// schema has gained since.
+	Regenerated      []string
+	ExcludeArguments []string
+	RenameArguments  map[string]string
+	ArgumentGoTypes  map[string]string
 }
 
 // MethodNames are the Go names of the endpoint's method and of its WithContext variant,
@@ -330,6 +396,11 @@ type EndpointConfig struct {
 	// configured here, instead of the one the existing file's method has (see
 	// MutationConfig.UpdateExisting).
 	UpdateExisting bool `yaml:"update_existing,omitempty"`
+	// AdditionalArgumentsMethod is for an endpoint the package already has a method for,
+	// when the schema has since gained arguments: the method stays exactly as it is, and a
+	// second endpoint, <Method>WithAdditionalArguments, takes every argument of the schema
+	// as include_optional_arguments does (see MutationConfig.AdditionalArgumentsMethod).
+	AdditionalArgumentsMethod bool `yaml:"additional_arguments_method,omitempty"`
 	// IncludeOptionalArguments makes the method take each optional (nullable) argument
 	// of the endpoint and of its path fields as a pointer, or as the slice it is for a
 	// list, so a caller can leave it unset or send a zero value on purpose. An unset argument is
@@ -420,6 +491,13 @@ type FieldConfig struct {
 	GoType string `yaml:"go_type,omitempty"`
 	// GoName replaces the Go field name.
 	GoName string `yaml:"go_name,omitempty"`
+	// Alias is the name the field is selected under in the package's documents, as
+	// "<alias>: <field>", and the name of its json tag, for a type whose implementations
+	// declare the field with different types, which GraphQL does not accept without an alias
+	// (e.g. managedEntityType selected as agentConfigurationManagedEntityType). Without it,
+	// the alias is derived from the existing code, or chosen for a conflict in a document
+	// the generation writes (see PackageConfig.FieldAlias).
+	Alias string `yaml:"alias,omitempty"`
 }
 
 // GetFieldConfig returns the override for the named GraphQL field, or nil.
@@ -435,6 +513,36 @@ func (t *TypeConfig) GetFieldConfig(name string) *FieldConfig {
 	}
 
 	return nil
+}
+
+// FieldAlias returns the alias the field of the GraphQL type is selected under and tagged
+// with, or empty when it has none: the one a types entry's field sets, else the one a
+// generation chose (AutoFieldAliases). A generation chooses none for a field of the type
+// that the existing code has under its own name (ExistingFieldNames).
+func (c *PackageConfig) FieldAlias(typeName, field string) string {
+	if c == nil {
+		return ""
+	}
+
+	for _, t := range c.Types {
+		if t.Name != typeName {
+			continue
+		}
+
+		if fc := t.GetFieldConfig(field); fc != nil && fc.Alias != "" {
+			return fc.Alias
+		}
+
+		break
+	}
+
+	return c.AutoFieldAliases[typeName][field]
+}
+
+// KeepsFieldName reports whether the existing code decodes the field of the type under its
+// own name, so that the generation does not choose an alias for it (see AutoFieldAliases).
+func (c *PackageConfig) KeepsFieldName(typeName, field string) bool {
+	return c != nil && c.ExistingFieldNames[typeName][field]
 }
 
 type StructTags struct {
@@ -529,6 +637,13 @@ func warnIgnoredKeys(c *Config) {
 			}).Warn("update_existing has no effect together with keep_existing; the existing code is kept as it is")
 		}
 
+		if names := additionalArgumentsIgnored(p); len(names) > 0 {
+			log.WithFields(log.Fields{
+				"package": p.Name,
+				"entries": names,
+			}).Warn("additional_arguments_method has no effect together with update_existing or keep_existing; update_existing changes the existing method and keep_existing leaves it alone")
+		}
+
 		if names := keepExistingNames(p); len(names) > 0 && !p.GetPreserveHandWritten() {
 			log.WithFields(log.Fields{
 				"package": p.Name,
@@ -540,6 +655,12 @@ func warnIgnoredKeys(c *Config) {
 			log.WithFields(log.Fields{
 				"package": p.Name,
 			}).Warn("keep_removed_fields needs preserve_hand_written, which is false; the existing code is replaced, not kept")
+		}
+
+		if p.AcceptTypeChanges && !(p.GetDeriveFromExisting() && p.GetPreserveHandWritten()) {
+			log.WithFields(log.Fields{
+				"package": p.Name,
+			}).Warn("accept_type_changes needs derive_from_existing and preserve_hand_written; without them the package's types are generated from the schema anyway and nothing is reported as accepted")
 		}
 	}
 }
@@ -563,6 +684,28 @@ func keepExistingNames(p PackageConfig) []string {
 	for _, q := range p.Queries {
 		for _, e := range q.Endpoints {
 			if e.KeepExisting {
+				names = append(names, e.Name)
+			}
+		}
+	}
+
+	return names
+}
+
+// additionalArgumentsIgnored returns the mutations and endpoints that set additional_arguments_method
+// together with update_existing or keep_existing, which win over it.
+func additionalArgumentsIgnored(p PackageConfig) []string {
+	var names []string
+
+	for _, m := range p.Mutations {
+		if m.AdditionalArgumentsMethod && (m.UpdateExisting || m.KeepExisting) {
+			names = append(names, m.Name)
+		}
+	}
+
+	for _, q := range p.Queries {
+		for _, e := range q.Endpoints {
+			if e.AdditionalArgumentsMethod && (e.UpdateExisting || e.KeepExisting) {
 				names = append(names, e.Name)
 			}
 		}
@@ -636,6 +779,27 @@ func (c *PackageConfig) CloneQueries() {
 	}
 
 	c.Queries = out
+}
+
+// AdditionalArgumentsEndpoint is the endpoint that makes the second method of one that sets
+// additional_arguments_method: the same field and the argument settings the entry gave, with
+// every optional argument taken as include_optional_arguments does, under the name of the
+// method plus AdditionalArgumentsSuffix. Its query constant and response type take their
+// names from it.
+func (e EndpointConfig) AdditionalArgumentsEndpoint() EndpointConfig {
+	method, _ := e.MethodNames()
+
+	return EndpointConfig{
+		Name:                     e.Name,
+		MaxQueryFieldDepth:       e.MaxQueryFieldDepth,
+		ExcludeFields:            slices.Clone(e.ExcludeFields),
+		ExcludeArguments:         slices.Clone(e.ExcludeArguments),
+		ArgumentGoTypes:          maps.Clone(e.ArgumentGoTypes),
+		RenameArguments:          maps.Clone(e.RenameArguments),
+		IncludeImplementations:   slices.Clone(e.IncludeImplementations),
+		IncludeOptionalArguments: true,
+		MethodName:               method + AdditionalArgumentsSuffix,
+	}
 }
 
 // generatesEndpoint reports whether the endpoint is one the generator writes a method for.

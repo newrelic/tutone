@@ -195,3 +195,166 @@ func TestExpandTypes_UnionReachedThroughAField(t *testing.T) {
 	assert.Contains(t, names, "SearchResult")
 	assert.Contains(t, names, "Quickstart")
 }
+
+// conflictSchema has an interface whose implementations declare the same fields with
+// different types: kind is nullable in the first and non-null in the second, code is a
+// string in both, size is a list in the third.
+func conflictSchema() *Schema {
+	scalar := func(name string) TypeRef { return TypeRef{Kind: KindScalar, Name: name} }
+	obj := func(name string) TypeRef { return TypeRef{Kind: KindObject, Name: name} }
+	nonNull := func(r TypeRef) TypeRef { return TypeRef{Kind: KindNonNull, OfType: &r} }
+	listOf := func(r TypeRef) TypeRef { return TypeRef{Kind: KindList, OfType: &r} }
+
+	return &Schema{Types: []*Type{
+		{Name: "RootQueryType", Kind: KindObject, Fields: []Field{{Name: "shop", Type: obj("Shop")}}},
+		{Name: "Shop", Kind: KindObject, Fields: []Field{{Name: "item", Type: TypeRef{Kind: KindInterface, Name: "ShopItem"}}}},
+		{
+			Name: "ShopItem", Kind: KindInterface,
+			Fields:        []Field{{Name: "id", Type: scalar("ID")}},
+			PossibleTypes: []TypeRef{obj("ShopAlphaItem"), obj("ShopBetaGadgetItem"), obj("ShopGammaItem")},
+		},
+		{Name: "ShopAlphaItem", Kind: KindObject, Fields: []Field{
+			{Name: "id", Type: scalar("ID")},
+			{Name: "kind", Type: scalar("Kind")},
+			{Name: "code", Type: scalar("String")},
+		}},
+		{Name: "ShopBetaGadgetItem", Kind: KindObject, Fields: []Field{
+			{Name: "id", Type: scalar("ID")},
+			{Name: "kind", Type: nonNull(scalar("Kind"))},
+			{Name: "code", Type: scalar("String")},
+		}},
+		{Name: "ShopGammaItem", Kind: KindObject, Fields: []Field{
+			{Name: "id", Type: scalar("ID")},
+			{Name: "kind", Type: scalar("Kind")},
+			{Name: "size", Type: listOf(scalar("Int"))},
+		}},
+		{Name: "Kind", Kind: KindENUM},
+		{Name: "ID", Kind: KindScalar},
+		{Name: "String", Kind: KindScalar},
+		{Name: "Int", Kind: KindScalar},
+	}}
+}
+
+func conflictPackage() *config.PackageConfig {
+	return &config.PackageConfig{Queries: []config.Query{{
+		Path:      []string{"shop"},
+		Endpoints: []config.EndpointConfig{{Name: "item", MaxQueryFieldDepth: 2}},
+	}}}
+}
+
+type testAliaser struct {
+	aliases map[string]map[string]string
+	plain   map[string]map[string]bool
+}
+
+func (a testAliaser) FieldAlias(typeName, field string) string { return a.aliases[typeName][field] }
+
+func (a testAliaser) KeepsFieldName(typeName, field string) bool { return a.plain[typeName][field] }
+
+func TestDetectFieldConflicts(t *testing.T) {
+	t.Parallel()
+
+	s := conflictSchema()
+
+	got := s.DetectFieldConflicts(conflictPackage())
+
+	// The last implementation to select a field sets its type. The second's kind differs in its
+	// nullability, which GraphQL treats as another type, and takes the alias: its name without the
+	// namespace it shares with the interface (Shop) and the field. code is the same everywhere,
+	// size is only in one.
+	assert.Equal(t, map[string]map[string]string{
+		"ShopBetaGadgetItem": {"kind": "betaGadgetItemKind"},
+	}, got)
+}
+
+func TestDetectFieldConflicts_TheLastImplementationKeepsTheName(t *testing.T) {
+	t.Parallel()
+
+	s := conflictSchema()
+
+	for _, typ := range s.Types {
+		if typ.Name == "ShopItem" {
+			typ.PossibleTypes = typ.PossibleTypes[:2]
+		}
+	}
+
+	// kind is nullable in ShopAlphaItem, which comes first, and non-null in ShopBetaGadgetItem.
+	assert.Equal(t, map[string]map[string]string{
+		"ShopAlphaItem": {"kind": "alphaItemKind"},
+	}, s.DetectFieldConflicts(conflictPackage()))
+}
+
+func TestDetectFieldConflicts_NothingToFindWithoutAnEndpoint(t *testing.T) {
+	t.Parallel()
+
+	s := conflictSchema()
+
+	assert.Empty(t, s.DetectFieldConflicts(&config.PackageConfig{}))
+	assert.Nil(t, s.conflicts, "the collector is off again")
+}
+
+func TestType_GetQueryStringFields_Aliases(t *testing.T) {
+	t.Parallel()
+
+	s := conflictSchema()
+	item, err := s.LookupTypeByName("ShopItem")
+	require.NoError(t, err)
+
+	// A configured alias is written as "<alias>: <field>" in the fragment of its type only.
+	s.Aliases = testAliaser{aliases: map[string]map[string]string{"ShopBetaGadgetItem": {"kind": "betaKind"}}}
+
+	got := item.GetQueryStringFields(s, 0, 2, false, nil)
+
+	assert.Contains(t, got, "... on ShopBetaGadgetItem {\n\t__typename\n\tcode\n\tbetaKind: kind\n}")
+	assert.Contains(t, got, "... on ShopAlphaItem {\n\t__typename\n\tcode\n\tkind\n}")
+	assert.Contains(t, got, "... on ShopGammaItem {\n\t__typename\n\tkind\n", "the others keep the field as it is")
+
+	// An aliased field is not in conflict any more.
+	assert.Empty(t, s.DetectFieldConflicts(conflictPackage()))
+}
+
+func TestDetectFieldConflicts_FieldsThatKeepTheirNameAreNotAliased(t *testing.T) {
+	t.Parallel()
+
+	s := conflictSchema()
+	pkg := conflictPackage()
+	pkg.ExistingFieldNames = map[string]map[string]bool{"ShopBetaGadgetItem": {"kind": true}}
+
+	s.Aliases = pkg
+
+	// The existing code decodes the second implementation's kind under its own name, so the
+	// implementation that is new takes the alias.
+	got := s.DetectFieldConflicts(pkg)
+
+	assert.Equal(t, map[string]map[string]string{"ShopAlphaItem": {"kind": "alphaItemKind"}, "ShopGammaItem": {"kind": "gammaItemKind"}}, got)
+}
+
+func TestTrimNamespace(t *testing.T) {
+	t.Parallel()
+
+	typ := func(name string, possible ...string) *Type {
+		x := &Type{Name: name}
+		for _, p := range possible {
+			x.PossibleTypes = append(x.PossibleTypes, TypeRef{Name: p})
+		}
+
+		return x
+	}
+
+	assert.Equal(t, "AgentConfiguration", trimNamespace(typ("EntityManagementEntity"), typ("EntityManagementAgentConfigurationEntity")))
+	assert.Equal(t, "Fleet", trimNamespace(typ("EntityManagementEntity"), typ("EntityManagementFleetEntity")))
+	assert.Equal(t, "AssignErrorGroupError", trimNamespace(typ("ErrorsInboxResponseError"), typ("ErrorsInboxAssignErrorGroupError")))
+	// A union named for what it holds shares nothing with its members but their own prefix.
+	assert.Equal(t, "Template", trimNamespace(typ("SearchResult", "CatalogTemplate", "CatalogQuickstart"), typ("CatalogTemplate")))
+	// Nothing left of the name: it stays whole.
+	assert.Equal(t, "Entity", trimNamespace(typ("Entity"), typ("Entity")))
+}
+
+func TestConflictAlias_FallsBackToTheWholeNameWhenItCollides(t *testing.T) {
+	t.Parallel()
+
+	parent := &Type{Name: "ShopItem"}
+	impl := &Type{Name: "ShopBetaItem", Fields: []Field{{Name: "betaItemKind"}, {Name: "kind"}}}
+
+	assert.Equal(t, "shopBetaItemKind", conflictAlias(parent, impl, "kind"))
+}

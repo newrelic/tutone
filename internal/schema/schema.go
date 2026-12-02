@@ -30,6 +30,24 @@ type Schema struct {
 	QueryType        *Type   `json:"queryType,omitempty"`
 	SubscriptionType *Type   `json:"subscriptionType,omitempty"`
 	Types            []*Type `json:"types,omitempty"`
+
+	// Aliases says under which name a field of a type is selected in the documents the
+	// schema writes, see FieldAliaser. It is set for the package being generated.
+	Aliases FieldAliaser `json:"-"`
+
+	// conflicts, when set, collects the fields GetQueryStringFields finds two
+	// implementations of an interface or union declare with different types, instead of
+	// leaving them to the caller. See DetectFieldConflicts.
+	conflicts map[string]map[string]string
+}
+
+// FieldAliaser says how a field of a GraphQL type is named in a response. *config.PackageConfig is one.
+type FieldAliaser interface {
+	// FieldAlias returns the alias the field is selected under, or empty.
+	FieldAlias(typeName, field string) string
+	// KeepsFieldName reports whether the field is not to be given an alias, because code
+	// that exists already decodes it under its own name.
+	KeepsFieldName(typeName, field string) bool
 }
 
 type queryStringData struct {
@@ -48,8 +66,10 @@ type queryStringData struct {
 
 type mutationStringData struct {
 	MutationName string
-	Args         []QueryArg
-	Fields       string
+	// Alias, when set, is the name the response returns the mutation's result under.
+	Alias  string
+	Args   []QueryArg
+	Fields string
 	// Selection is false for a mutation of a scalar or enum type, which has no fields to select.
 	Selection bool
 }
@@ -319,6 +339,49 @@ func (s *Schema) GetInputFieldsForQueryPath(queryPath []string) map[string][]Fie
 	return fields
 }
 
+// DetectFieldConflicts writes the documents of the package's endpoints and mutations once,
+// without keeping them, and returns the fields that need an alias in them, as the name of
+// the type to the field to the alias: the fields two implementations of an interface or
+// union declare with different types, which GraphQL rejects under one response name. A
+// field that Aliases gives an alias is not among them. The operations the package keeps as
+// they are write no document, so they are left out.
+func (s *Schema) DetectFieldConflicts(pkg *config.PackageConfig) map[string]map[string]string {
+	s.conflicts = map[string]map[string]string{}
+
+	defer func() { s.conflicts = nil }()
+
+	for _, q := range pkg.Queries {
+		typePath, err := s.LookupQueryTypesByFieldPath(q.Path)
+		if err != nil || len(typePath) == 0 {
+			continue
+		}
+
+		for _, e := range q.Endpoints {
+			if e.KeepExisting || pkg.KeepsOperation("endpoint:"+e.Name) {
+				continue
+			}
+
+			s.GetQueryStringForEndpoint(typePath, q.Path, e)
+		}
+	}
+
+	for _, m := range pkg.Mutations {
+		if m.KeepExisting {
+			continue
+		}
+
+		for _, field := range s.LookupMutationsByPattern(m.Name) {
+			if pkg.KeepsOperation("mutation:" + field.Name) {
+				continue
+			}
+
+			s.GetQueryStringForMutation(&field, m)
+		}
+	}
+
+	return s.conflicts
+}
+
 // QueryFieldsForTypeName will lookup a type by the received name, and return
 // the query fields for that type, or log an error and return and empty string.
 // The returned string is used in a mutation, so that the relevant fields are
@@ -496,6 +559,13 @@ func (s *Schema) GetQueryArg(field Field) QueryArg {
 
 // GetQueryStringForMutation packs a nerdgraph query header and footer around the set of query fields GraphQL mutation name.
 func (s *Schema) GetQueryStringForMutation(mutation *Field, cfg config.MutationConfig) string {
+	return s.GetQueryStringForMutationAs(mutation, cfg, "")
+}
+
+// GetQueryStringForMutationAs is GetQueryStringForMutation for a document that returns the
+// result of the mutation under the alias, so that a method of another name than the field's
+// can decode it. An empty alias writes none.
+func (s *Schema) GetQueryStringForMutationAs(mutation *Field, cfg config.MutationConfig, alias string) string {
 	log.WithFields(log.Fields{
 		"depth": cfg.MaxQueryFieldDepth,
 		"name":  mutation.Name,
@@ -503,6 +573,7 @@ func (s *Schema) GetQueryStringForMutation(mutation *Field, cfg config.MutationC
 
 	data := mutationStringData{
 		MutationName: mutation.Name,
+		Alias:        alias,
 		Selection:    !mutation.Type.IsLeaf(),
 	}
 
@@ -602,7 +673,7 @@ var mutationHeaderTemplate = `mutation{{ if .Args }}(
 	{{- range .Args}}
 	${{.Key}}: {{.Value}},
 	{{- end}}
-){{ end }} { {{.MutationName}}{{ if .Args }}(
+){{ end }} { {{ if .Alias }}{{.Alias}}: {{ end }}{{.MutationName}}{{ if .Args }}(
 	{{- range .Args}}
 	{{.Key}}: ${{.Key}},
 	{{- end}}

@@ -1201,6 +1201,92 @@ func (p *gqlParser) selection() (*gqlSelection, error) {
 	return s, err
 }
 
+// DocumentAlias is a field the documents of existing code select under an alias,
+// "<Alias>: <Field>", inside the selection of a type.
+type DocumentAlias struct {
+	// Type is the type condition of the inline fragment or named fragment the selection
+	// is in, or empty when the selection is not directly in one.
+	Type  string
+	Alias string
+	Field string
+}
+
+// DocumentAliases lists the aliases the GraphQL documents in the Go sources select fields
+// under, in the order the files are given by name and the documents appear. The aliases of
+// an operation's own root field (a mutation selected under another name) are not among
+// them, since they are not a field of a type.
+func DocumentAliases(files map[string][]byte) []DocumentAlias {
+	var out []DocumentAlias
+
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+
+	sort.Strings(names)
+
+	for _, name := range names {
+		f, err := parser.ParseFile(token.NewFileSet(), name, files[name], 0)
+		if err != nil {
+			continue
+		}
+
+		ast.Inspect(f, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || !looksLikeGraphQL(s) || !strings.ContainsAny(s, "{}") {
+				return true
+			}
+
+			doc, err := parseGraphQL(s)
+			if err != nil {
+				return true
+			}
+
+			for _, op := range doc.ops {
+				out = collectAliases(out, op.sel, "", 0)
+			}
+
+			for _, fr := range doc.frags {
+				out = collectAliases(out, fr.sel, fr.cond, 1)
+			}
+
+			return true
+		})
+	}
+
+	return out
+}
+
+// collectAliases appends the aliased fields of a selection set and of those it contains.
+// cond is the type condition of the fragment the set is directly in, and depth the number
+// of fields the set is below.
+func collectAliases(out []DocumentAlias, sel []*gqlSelection, cond string, depth int) []DocumentAlias {
+	for _, s := range sel {
+		switch s.kind {
+		case selInline:
+			c := s.name
+			if c == "" {
+				c = cond
+			}
+
+			out = collectAliases(out, s.sel, c, depth)
+		case selField:
+			if s.alias != "" && depth > 0 {
+				out = append(out, DocumentAlias{Type: cond, Alias: s.alias, Field: s.name})
+			}
+
+			out = collectAliases(out, s.sel, "", depth+1)
+		}
+	}
+
+	return out
+}
+
 // looksLikeGraphQL reports whether s begins like an executable document, which is
 // how a Go string is told apart from a query before parsing it.
 func looksLikeGraphQL(s string) bool {
@@ -1231,6 +1317,81 @@ func isNameRune(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode
 // the variables or arguments the generator has and the existing document lacks, is
 // the schema moving and is not reported. The result is empty when there is none.
 func graphQLHandEdits(existing, generated *gqlDoc) []string {
+	return graphQLHandEditsKnown(existing, generated, nil)
+}
+
+// fieldSets are, for each struct type a package declares, the field names in its json tags.
+type fieldSets []map[string]bool
+
+// leftOut returns the fields generated selects, and existing does not, that a struct of the
+// package already declares next to every field existing selects. Such a field was known to
+// the code when the document was written and was left out of it by hand, where a field no
+// struct has is one the schema added since. __typename is the generator's, never a choice.
+func (k fieldSets) leftOut(existing, generated []*gqlSelection) []string {
+	if len(k) == 0 {
+		return nil
+	}
+
+	have := map[string]bool{}
+
+	for _, s := range existing {
+		if s.kind == selField {
+			have[s.name] = true
+		}
+	}
+
+	if len(have) == 0 {
+		return nil
+	}
+
+	var missing []string
+
+	for _, s := range generated {
+		if s.kind == selField && s.name != "__typename" && !have[s.name] {
+			missing = append(missing, s.name)
+		}
+	}
+
+	if len(missing) == 0 {
+		return nil
+	}
+
+	var best []string
+
+	for _, fields := range k {
+		covers := true
+
+		for name := range have {
+			if name != "__typename" && !fields[name] {
+				covers = false
+
+				break
+			}
+		}
+
+		if !covers {
+			continue
+		}
+
+		var known []string
+
+		for _, name := range missing {
+			if fields[name] {
+				known = append(known, name)
+			}
+		}
+
+		if len(known) > len(best) {
+			best = known
+		}
+	}
+
+	return best
+}
+
+// graphQLHandEditsKnown is graphQLHandEdits that also reports, given the struct fields of
+// the existing package, the fields a selection leaves out by hand.
+func graphQLHandEditsKnown(existing, generated *gqlDoc, known fieldSets) []string {
 	var out []string
 
 	frags := map[string]*gqlFragmentDef{}
@@ -1246,7 +1407,7 @@ func graphQLHandEdits(existing, generated *gqlDoc) []string {
 			continue
 		}
 
-		out = append(out, diffSelections("fragment "+f.name, f.sel, g.sel)...)
+		out = append(out, diffSelections("fragment "+f.name, f.sel, g.sel, known)...)
 	}
 
 	for _, eop := range existing.ops {
@@ -1257,7 +1418,7 @@ func graphQLHandEdits(existing, generated *gqlDoc) []string {
 			continue
 		}
 
-		out = append(out, diffOperation(eop, gop)...)
+		out = append(out, diffOperation(eop, gop, known)...)
 	}
 
 	return out
@@ -1280,7 +1441,7 @@ func matchOperation(e *gqlOperation, gs []*gqlOperation) *gqlOperation {
 	return nil
 }
 
-func diffOperation(e, g *gqlOperation) []string {
+func diffOperation(e, g *gqlOperation, known fieldSets) []string {
 	var out []string
 
 	gvars := map[string]gqlVariable{}
@@ -1308,7 +1469,7 @@ func diffOperation(e, g *gqlOperation) []string {
 
 	out = append(out, diffDirectives("operation", e.directives, g.directives)...)
 
-	return append(out, diffSelections(e.kind, e.sel, g.sel)...)
+	return append(out, diffSelections(e.kind, e.sel, g.sel, known)...)
 }
 
 func diffDirectives(where string, e, g []string) []string {
@@ -1328,8 +1489,12 @@ func diffDirectives(where string, e, g []string) []string {
 	return out
 }
 
-func diffSelections(path string, e, g []*gqlSelection) []string {
+func diffSelections(path string, e, g []*gqlSelection, known fieldSets) []string {
 	var out []string
+
+	if left := known.leftOut(e, g); len(left) > 0 {
+		out = append(out, fmt.Sprintf("%s: leaves out %s, which the package's types declare", path, strings.Join(left, ", ")))
+	}
 
 	gInlineCount := 0
 
@@ -1351,7 +1516,7 @@ func diffSelections(path string, e, g []*gqlSelection) []string {
 			switch {
 			case gs != nil:
 				out = append(out, diffDirectives(path+" ... on "+es.name, es.directives, gs.directives)...)
-				out = append(out, diffSelections(path+" ... on "+es.name, es.sel, gs.sel)...)
+				out = append(out, diffSelections(path+" ... on "+es.name, es.sel, gs.sel, known)...)
 			case gInlineCount == 0:
 				// The generator selects this position without any inline fragment, so the
 				// fragment was written by hand rather than added or dropped by the schema.
@@ -1375,7 +1540,7 @@ func diffSelections(path string, e, g []*gqlSelection) []string {
 
 			out = append(out, diffArguments(here, es.args, gs.args)...)
 			out = append(out, diffDirectives(here, es.directives, gs.directives)...)
-			out = append(out, diffSelections(here, es.sel, gs.sel)...)
+			out = append(out, diffSelections(here, es.sel, gs.sel, known)...)
 		}
 	}
 

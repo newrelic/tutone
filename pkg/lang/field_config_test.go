@@ -177,3 +177,47 @@ func TestGetStructField_AppliesTypeFieldConfig(t *testing.T) {
 	assert.Equal(t, "bool", plain.Type)
 	assert.Equal(t, "`json:\"enabled,omitempty\"`", plain.Tags)
 }
+
+func TestGetStructField_Alias(t *testing.T) {
+	t.Parallel()
+
+	parent := &schema.Type{Name: "Agent", Kind: schema.KindObject}
+	f := schema.Field{Name: "kind", Type: schema.TypeRef{Kind: schema.KindScalar, Name: "String"}}
+
+	// An alias from a types entry, and one a generation chose, rename the json tag and the key
+	// the decoder of an interface-typed field reads.
+	for name, pkg := range map[string]*config.PackageConfig{
+		"configured": {Types: []config.TypeConfig{{Name: "Agent", Fields: []config.FieldConfig{{Name: "kind", Alias: "agentKind"}}}}},
+		"chosen":     {AutoFieldAliases: map[string]map[string]string{"Agent": {"kind": "agentKind"}}},
+	} {
+		got := getStructField(f, pkg, parent)
+
+		assert.Equal(t, "Kind", got.Name, name)
+		assert.Equal(t, "agentKind", got.TagKey, name)
+		assert.Equal(t, "`json:\"agentKind,omitempty\"`", got.Tags, name)
+	}
+
+	// Another type's field of the same name is not renamed.
+	other := getStructField(f, &config.PackageConfig{AutoFieldAliases: map[string]map[string]string{"Fleet": {"kind": "fleetKind"}}}, parent)
+	assert.Equal(t, "kind", other.TagKey)
+	assert.Equal(t, "`json:\"kind,omitempty\"`", other.Tags)
+
+	// With the other options of the field: omitempty off keeps the alias.
+	got := getStructField(f, &config.PackageConfig{Types: []config.TypeConfig{{Name: "Agent", Fields: []config.FieldConfig{{Name: "kind", Alias: "agentKind", OmitEmpty: boolPtr(false)}}}}}, parent)
+	assert.Equal(t, "`json:\"agentKind\"`", got.Tags)
+}
+
+func TestCheckFieldConfigs_Alias(t *testing.T) {
+	t.Parallel()
+
+	fields := []schema.Field{{Name: "kind"}, {Name: "name"}}
+	with := func(alias string) *config.TypeConfig {
+		return &config.TypeConfig{Fields: []config.FieldConfig{{Name: "kind", Alias: alias}}}
+	}
+
+	assert.NoError(t, checkFieldConfigs("T", with("agentKind"), fields))
+	assert.NoError(t, checkFieldConfigs("T", with(""), fields))
+	assert.ErrorContains(t, checkFieldConfigs("T", with("agent kind"), fields), "not a GraphQL name")
+	assert.ErrorContains(t, checkFieldConfigs("T", with("1kind"), fields), "not a GraphQL name")
+	assert.ErrorContains(t, checkFieldConfigs("T", with("name"), fields), "is the name of a field")
+}

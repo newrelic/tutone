@@ -276,7 +276,7 @@ func ResolveCaseSpelling(file string) string {
 			log.WithFields(log.Fields{
 				"generated_name": base,
 				"existing_name":  e.Name(),
-			}).Warn("writing to the existing file name, which differs only in letter case; set file_name on the package to silence this")
+			}).Warn("writing to the existing file name, which differs only in letter case; to silence this, set file_name on the package and use {{.FileName}} in the generator's fileName template")
 
 			return filepath.Join(filepath.Dir(file), e.Name())
 		}

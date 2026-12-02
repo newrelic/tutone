@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/token"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -472,10 +473,42 @@ func generatedMutations(s *schema.Schema, pkgConfig *config.PackageConfig) ([]ge
 			}
 
 			mutations = append(mutations, generatedMutation{field: field, method: method})
+
+			if add := pkgMutation.AdditionalMethod; add != nil && slices.Contains(add.Fields, field.Name) {
+				sibling := additionalArgumentsMutation(s, field, pkgConfig, pkgMutation, add)
+
+				if err := checkUniqueParameters(sibling); err != nil {
+					return nil, err
+				}
+
+				mutations = append(mutations, generatedMutation{field: field, method: sibling})
+			}
 		}
 	}
 
 	return mutations, nil
+}
+
+// additionalArgumentsMutation is the second method of a mutation with additional_arguments_method:
+// <Method>WithAdditionalArguments takes every argument of the schema, an optional one as
+// something that can be unset. Its document returns the result under the name of the
+// method, so that the response type the template writes for that name decodes it.
+func additionalArgumentsMutation(s *schema.Schema, field schema.Field, pkgConfig *config.PackageConfig, cfg config.MutationConfig, add *config.AdditionalArgumentsMethod) GoMethod {
+	method := goMethodForField(field, pkgConfig, nil, methodArgOptions{
+		Exclude:         add.ExcludeArguments,
+		Rename:          add.RenameArguments,
+		GoTypes:         add.ArgumentGoTypes,
+		IncludeOptional: true,
+	})
+
+	method.Name += config.AdditionalArgumentsSuffix
+
+	cfg.ExcludeArguments = add.ExcludeArguments
+	method.QueryString = s.GetQueryStringForMutationAs(&field, cfg, lowerFirst(field.Name)+config.AdditionalArgumentsSuffix)
+
+	setReturnAlias(&method)
+
+	return method
 }
 
 // setReturnAlias gives a method whose return type is not an exported identifier an
@@ -1154,6 +1187,13 @@ func getStructField(f schema.Field, pkgConfig *config.PackageConfig, parentType 
 
 	applyFieldConfig(&field, fc)
 
+	// The documents select the field under its alias, so that is the name in the response.
+	if alias := pkgConfig.FieldAlias(parentType.Name, f.Name); alias != "" {
+		field.TagKey = alias
+		field.Tags = strings.ReplaceAll(field.Tags, `"`+f.Name+`"`, `"`+alias+`"`)
+		field.Tags = strings.ReplaceAll(field.Tags, `"`+f.Name+`,`, `"`+alias+`,`)
+	}
+
 	return field
 }
 
@@ -1468,6 +1508,32 @@ func checkFieldConfigs(typeName string, c *config.TypeConfig, fields []schema.Fi
 
 		if !found {
 			return fmt.Errorf("type %q: fields names %q, which is not a field of the type", typeName, fc.Name)
+		}
+
+		if err := checkFieldAlias(typeName, fc, fields); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+var graphQLNameRe = regexp.MustCompile(`^[_A-Za-z][_0-9A-Za-z]*$`)
+
+// checkFieldAlias fails when the alias of a field is not a GraphQL name or is the name of
+// a field of the type, which the alias would then hide or collide with.
+func checkFieldAlias(typeName string, fc config.FieldConfig, fields []schema.Field) error {
+	if fc.Alias == "" {
+		return nil
+	}
+
+	if !graphQLNameRe.MatchString(fc.Alias) {
+		return fmt.Errorf("type %q: field %q: alias %q is not a GraphQL name", typeName, fc.Name, fc.Alias)
+	}
+
+	for _, f := range fields {
+		if f.Name == fc.Alias {
+			return fmt.Errorf("type %q: field %q: alias %q is the name of a field of the type", typeName, fc.Name, fc.Alias)
 		}
 	}
 

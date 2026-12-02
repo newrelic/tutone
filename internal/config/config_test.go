@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
@@ -299,4 +300,83 @@ func TestLoadConfig_UpdateExisting(t *testing.T) {
 	require.Len(t, hook.AllEntries(), 1)
 	assert.Equal(t, log.WarnLevel, hook.LastEntry().Level)
 	assert.Contains(t, hook.LastEntry().Message, "update_existing")
+}
+
+func TestLoadConfig_AdditionalArgumentsMethod(t *testing.T) {
+	// Not parallel: the hook is on the standard logger.
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+
+	yml := `packages:
+  - name: p
+    mutations:
+      - name: m
+        additional_arguments_method: true
+    queries:
+      - path: [actor]
+        endpoints:
+          - name: e
+            additional_arguments_method: true
+`
+	cfg, err := LoadConfig(writeConfig(t, yml))
+	require.NoError(t, err)
+
+	assert.True(t, cfg.Packages[0].Mutations[0].AdditionalArgumentsMethod)
+	assert.True(t, cfg.Packages[0].Queries[0].Endpoints[0].AdditionalArgumentsMethod)
+	assert.Empty(t, hook.AllEntries())
+
+	// update_existing and keep_existing win over it, which is worth a warning.
+	for _, other := range []string{"update_existing", "keep_existing"} {
+		hook.Reset()
+
+		both := "packages:\n  - name: p\n    mutations:\n      - name: m\n        additional_arguments_method: true\n        " + other + ": true\n"
+		_, err = LoadConfig(writeConfig(t, both))
+		require.NoError(t, err)
+
+		var warned bool
+
+		for _, e := range hook.AllEntries() {
+			warned = warned || (e.Level == log.WarnLevel && strings.Contains(e.Message, "additional_arguments_method"))
+		}
+
+		assert.True(t, warned, other)
+	}
+}
+
+func TestEndpointConfig_AdditionalArgumentsEndpoint(t *testing.T) {
+	t.Parallel()
+
+	e := EndpointConfig{
+		Name:                      "destinations",
+		MethodName:                "GetDestinationsAccount",
+		ContextMethodName:         "GetDestinationsWithContextAccount",
+		MaxQueryFieldDepth:        4,
+		ExcludeArguments:          []string{"sorter"},
+		IncludeArguments:          []string{"cursor"},
+		ArgumentGoTypes:           map[string]string{"cursor": "*string"},
+		AdditionalArgumentsMethod: true,
+	}
+
+	got := e.AdditionalArgumentsEndpoint()
+
+	method, ctxMethod := got.MethodNames()
+	assert.Equal(t, "GetDestinationsAccountWithAdditionalArguments", method)
+	assert.Equal(t, "GetDestinationsAccountWithAdditionalArgumentsWithContext", ctxMethod)
+	assert.Equal(t, "destinations", got.Name)
+	assert.Equal(t, 4, got.MaxQueryFieldDepth)
+	assert.True(t, got.IncludeOptionalArguments, "every optional argument can be unset")
+	assert.Equal(t, []string{"sorter"}, got.ExcludeArguments)
+	assert.Equal(t, map[string]string{"cursor": "*string"}, got.ArgumentGoTypes)
+	assert.Empty(t, got.IncludeArguments)
+	assert.False(t, got.AdditionalArgumentsMethod, "the second method has no second method")
+
+	// Its settings are its own.
+	got.ExcludeArguments[0] = "other"
+	got.ArgumentGoTypes["cursor"] = "int"
+	assert.Equal(t, []string{"sorter"}, e.ExcludeArguments)
+	assert.Equal(t, "*string", e.ArgumentGoTypes["cursor"])
+
+	plain := EndpointConfig{Name: "things"}.AdditionalArgumentsEndpoint()
+	method, _ = plain.MethodNames()
+	assert.Equal(t, "GetThingsWithAdditionalArguments", method)
 }

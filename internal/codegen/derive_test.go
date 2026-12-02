@@ -787,6 +787,23 @@ func TestDeriveOperationOverlay_Skips(t *testing.T) {
 	})
 }
 
+func TestDeriveOperationOverlay_AdditionalArgumentsMethodIsNotDerived(t *testing.T) {
+	t.Parallel()
+
+	// One entry matches both methods. The second takes every argument by design, so it
+	// must not make the entry "mixed" and cost the first its kept signature.
+	generated := apiFile(apiMethod("EntityDelete", apiParam{"iD", "string", "id"}, apiParam{"version", "int", "version"}) +
+		apiMethod("EntityDelete"+config.AdditionalArgumentsSuffix, apiParam{"iD", "string", "id"}, apiParam{"version", "*int", "version"}))
+	existing := apiFile(apiMethod("EntityDelete", apiParam{"iD", "string", ""}) +
+		apiMethod("EntityDelete"+config.AdditionalArgumentsSuffix, apiParam{"iD", "string", ""}, apiParam{"version", "*int", ""}))
+
+	overlay, err := DeriveOperationOverlay(existing, generated, config.PackageConfig{Mutations: []config.MutationConfig{{Name: "entityDelete.*"}}})
+	require.NoError(t, err)
+	assert.Empty(t, overlay.Notes)
+	require.Len(t, overlay.Mutations, 1)
+	assert.Equal(t, []string{"version"}, overlay.Mutations[0].ExcludeArguments)
+}
+
 func TestDeriveOperationOverlay_CannotKeep(t *testing.T) {
 	t.Parallel()
 
@@ -929,12 +946,46 @@ func TestUpdateExistingMethods(t *testing.T) {
 	got, err := UpdateExistingMethods([]byte(src), pkg)
 	require.NoError(t, err)
 
+	// The document goes with the method: it is generated again too.
 	assert.Equal(t, map[string]bool{
-		"Demo.AlertsCreate": true, "Demo.AlertsCreateWithContext": true,
-		"Demo.GetThings": true, "Demo.GetThingsWithContext": true,
+		"Demo.AlertsCreate": true, "Demo.AlertsCreateWithContext": true, "alertsCreateQuery": true,
+		"Demo.GetThings": true, "Demo.GetThingsWithContext": true, "getThingsQuery": true,
 	}, got)
 
 	none, err := UpdateExistingMethods([]byte(src), config.PackageConfig{})
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}
+
+func TestUpdateExistingMethods_RegeneratedAdditionalArgumentsMethod(t *testing.T) {
+	t.Parallel()
+
+	src := "package demo\n\nimport \"context\"\n" +
+		apiMethod("AlertsCreate", apiParam{"name", "string", "name"}) +
+		apiMethod("AlertsCreate"+config.AdditionalArgumentsSuffix, apiParam{"name", "string", "name"})
+
+	pkg := config.PackageConfig{
+		Mutations: []config.MutationConfig{{
+			Name:                      "alertsCreate",
+			AdditionalArgumentsMethod: true,
+			AdditionalMethod:          &config.AdditionalArgumentsMethod{Fields: []string{"alertsCreate"}, Regenerated: []string{"alertsCreate"}},
+		}},
+	}
+
+	got, err := UpdateExistingMethods([]byte(src), pkg)
+	require.NoError(t, err)
+
+	// Only the second method and its document: the base method is not touched.
+	assert.Equal(t, map[string]bool{
+		"Demo.AlertsCreateWithAdditionalArguments":            true,
+		"Demo.AlertsCreateWithAdditionalArgumentsWithContext": true,
+		"alertsCreateWithAdditionalArgumentsQuery":            true,
+	}, got)
+
+	// A second method that is generated for the first time has nothing to regenerate.
+	pkg.Mutations[0].AdditionalMethod.Regenerated = nil
+
+	none, err := UpdateExistingMethods([]byte(src), pkg)
 	require.NoError(t, err)
 	assert.Empty(t, none)
 }
@@ -998,4 +1049,124 @@ func TestStructFieldsDiffer(t *testing.T) {
 	assert.False(t, StructFieldsDiffer(existing, generated, "B"))
 	assert.False(t, StructFieldsDiffer(existing, generated, "Missing"))
 	assert.Equal(t, map[string]bool{"A": true, "B": true}, StructTypes(generated))
+}
+
+func deriveWith(t *testing.T, existing, generated string, opts TypeOverlayOptions) *TypeOverlay {
+	t.Helper()
+
+	o, err := DeriveTypeOverlayWith([]byte("package p\n"+existing), []byte("package p\n"+generated), opts)
+	require.NoError(t, err)
+
+	return o
+}
+
+func TestDeriveTypeOverlay_AliasFromTheDocuments(t *testing.T) {
+	existing := "type A struct {\n\tKind E `json:\"agentKind,omitempty\"`\n\tOther string `json:\"other,omitempty\"`\n}\n"
+	generated := "type A struct {\n\tKind E `json:\"kind,omitempty\"`\n\tOther string `json:\"otherName,omitempty\"`\n}\n"
+
+	// The documents select the field under the alias the struct is tagged with.
+	o := deriveWith(t, existing, generated, TypeOverlayOptions{Aliases: []DocumentAlias{{Type: "A", Alias: "agentKind", Field: "kind"}}})
+
+	assert.Equal(t, config.FieldConfig{Name: "kind", Alias: "agentKind"}, fieldOf(t, o, "A", "kind"))
+	assert.Empty(t, o.Removed, "an aliased field is not a removed one")
+
+	// The type condition of the fragment need not be given.
+	o = deriveWith(t, existing, generated, TypeOverlayOptions{Aliases: []DocumentAlias{{Alias: "agentKind", Field: "kind"}}})
+	assert.Equal(t, "agentKind", fieldOf(t, o, "A", "kind").Alias)
+
+	// Without a document that does it, a different json name is no alias: the field is not carried over.
+	for _, aliases := range [][]DocumentAlias{nil, {{Type: "B", Alias: "agentKind", Field: "kind"}}, {{Type: "A", Alias: "agentKind", Field: "other"}}} {
+		o = deriveWith(t, existing, generated, TypeOverlayOptions{Aliases: aliases})
+		assert.Empty(t, o.Types)
+	}
+
+	// The other differences of the field are derived under the schema's name for it.
+	o = deriveWith(t, "type A struct {\n\tKind *E `json:\"agentKind\"`\n}\n", generated, TypeOverlayOptions{Aliases: []DocumentAlias{{Alias: "agentKind", Field: "kind"}}})
+	assert.Equal(t, config.FieldConfig{Name: "kind", Alias: "agentKind", Pointer: boolPtr(true), OmitEmpty: boolPtr(false)}, fieldOf(t, o, "A", "kind"))
+}
+
+func TestMergeTypeOverlay_AliasFillsOnlyWhatIsUnset(t *testing.T) {
+	overlay := []config.TypeConfig{{Name: "A", Fields: []config.FieldConfig{{Name: "x", Alias: "derived"}, {Name: "y", Alias: "derivedY"}}}}
+
+	merged := MergeTypeOverlay([]config.TypeConfig{{Name: "A", Fields: []config.FieldConfig{{Name: "x", Alias: "explicit"}}}}, overlay)
+
+	require.Len(t, merged, 1)
+	assert.Equal(t, []config.FieldConfig{{Name: "x", Alias: "explicit"}, {Name: "y", Alias: "derivedY"}}, merged[0].Fields)
+}
+
+func TestDeriveTypeOverlay_AcceptTypeChanges(t *testing.T) {
+	existing := "type A struct {\n" +
+		"\tPrompt []string `json:\"prompt\"`\n" +
+		"\tCount string `json:\"count,omitempty\"`\n" +
+		"\tWide int `json:\"wide,omitempty\"`\n" +
+		"\tChild Old `json:\"child,omitempty\"`\n" +
+		"\tHand Mine `json:\"hand,omitempty\"`\n" +
+		"\tEnabled string `json:\"enabled\"`\n" +
+		"\tPtr *bool `json:\"ptr,omitempty\"`\n" +
+		"\tGone string `json:\"gone\"`\n" +
+		"\tFlag *string `json:\"flag,omitempty\"`\n" +
+		"}\ntype Old struct{}\ntype Mine struct{}\n"
+	generated := "type A struct {\n" +
+		"\tPrompt string `json:\"prompt\"`\n" +
+		"\tCount int `json:\"count,omitempty\"`\n" +
+		"\tWide int64 `json:\"wide,omitempty\"`\n" +
+		"\tChild New `json:\"child,omitempty\"`\n" +
+		"\tHand Theirs `json:\"hand,omitempty\"`\n" +
+		"\tEnabled Mode `json:\"enabled\"`\n" +
+		"\tPtr bool `json:\"ptr,omitempty\"`\n" +
+		"\tFlag bool `json:\"flag\"`\n" +
+		"}\ntype Old struct{}\ntype New struct{}\ntype Theirs struct{}\ntype Mode string\n"
+
+	// Without the option nothing changes: the shapes are pinned, a list change is the schema's.
+	o := derive(t, existing, generated)
+	assert.Empty(t, o.Accepted)
+	assert.Equal(t, "string", fieldOf(t, o, "A", "count").GoType)
+	assert.Equal(t, "Old", fieldOf(t, o, "A", "child").GoType)
+	assert.True(t, o.KeepRemovedFields)
+	assert.Equal(t, []string{"A.Gone"}, o.Removed)
+	assert.Len(t, o.Skipped, 1)
+
+	o = deriveWith(t, existing, generated, TypeOverlayOptions{AcceptTypeChanges: true})
+
+	// A list that became a single value, a string that became a number, a struct that became another
+	// struct, and a pointer to a string that became a bool. A field the schema dropped is not accepted:
+	// it is kept as it is without the option.
+	assert.Equal(t, []string{"A.Prompt", "A.Count", "A.Child", "A.Flag"}, o.Accepted)
+	assert.True(t, o.KeepRemovedFields)
+	assert.Equal(t, []string{"A.Gone"}, o.Removed)
+
+	// What is a hand edit stays derived: another number type, a type of the package's own, a string where
+	// the schema has an enum, a pointer.
+	assert.Equal(t, config.FieldConfig{Name: "wide", GoType: "int"}, fieldOf(t, o, "A", "wide"))
+	assert.Equal(t, config.FieldConfig{Name: "hand", GoType: "Mine"}, fieldOf(t, o, "A", "hand"))
+	assert.Equal(t, config.FieldConfig{Name: "enabled", GoType: "string"}, fieldOf(t, o, "A", "enabled"))
+	assert.Equal(t, config.FieldConfig{Name: "ptr", Pointer: boolPtr(true)}, fieldOf(t, o, "A", "ptr"))
+
+	// The accepted ones have no option that pins the old shape.
+	// Neither has its pointer nor its omitempty: a bool with omitempty and no pointer could not send false.
+	for _, name := range []string{"prompt", "count", "child", "flag"} {
+		for _, tc := range o.Types {
+			assert.Nil(t, tc.GetFieldConfig(name), name)
+		}
+	}
+}
+
+func TestDeriveTypeOverlay_NewFieldTakesThePackagesSpelling(t *testing.T) {
+	o := derive(t,
+		"type A struct {\n\tOwningTeamIDs []string `json:\"owningTeamIds\"`\n}\n",
+		"type A struct {\n\tOwningTeamIds []string `json:\"owningTeamIds\"`\n}\n"+
+			"type B struct {\n\tOwningTeamIds []string `json:\"owningTeamIds\"`\n\tNotes string `json:\"notes\"`\n}\n")
+
+	assert.Equal(t, config.FieldConfig{Name: "owningTeamIds", GoName: "OwningTeamIDs"}, fieldOf(t, o, "B", "owningTeamIds"))
+}
+
+func TestDeriveTypeOverlay_NewFieldWithTwoSpellingsIsLeftAlone(t *testing.T) {
+	o := derive(t,
+		"type A struct {\n\tTeamIDs []string `json:\"teamIds\"`\n}\ntype C struct {\n\tTeamIds []string `json:\"teamIds\"`\n}\n",
+		"type A struct {\n\tTeamIDs []string `json:\"teamIds\"`\n}\ntype C struct {\n\tTeamIds []string `json:\"teamIds\"`\n}\n"+
+			"type B struct {\n\tTeamIds []string `json:\"teamIds\"`\n}\n")
+
+	for _, tc := range o.Types {
+		assert.NotEqual(t, "B", tc.Name, "no setting for B: the package spells teamIds two ways")
+	}
 }

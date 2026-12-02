@@ -100,6 +100,15 @@ func (h HandWritten) scan(path string) error {
 	return nil
 }
 
+// IsGeneratedSource reports whether a Go file's source carries the "Code generated ... DO NOT
+// EDIT" comment before its package clause: it is generator output, not hand-written. A file that
+// does not parse is not.
+func IsGeneratedSource(src []byte) bool {
+	head, err := parser.ParseFile(token.NewFileSet(), "", src, parser.ParseComments|parser.PackageClauseOnly)
+
+	return err == nil && isGenerated(head)
+}
+
 // isGenerated reports whether a comment before the package clause marks the file as
 // generated, in the form Go tools recognise but without requiring the final period,
 // which Tutone's own header omits.

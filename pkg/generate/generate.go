@@ -114,6 +114,7 @@ func generateAndReview(packageName string, cfg *config.Config, s *schema.Schema,
 	// Two endpoints of one name under different paths get the names their scopes give.
 	named := *pkg
 	named.AssignScopedMethodNames()
+	addAdditionalArgumentsMethods(&named, s, existing)
 
 	if err := checkOperationsGenerate(&named, s, existing); err != nil {
 		return err
@@ -241,7 +242,59 @@ func generateForPackage(packageName string, cfg *config.Config, s *schema.Schema
 	}
 	defer restore()
 
+	// The same for the names the documents select fields under.
+	defer applyFieldAliases(s, pkg)()
+
 	return generatePkgTypes(pkg, cfg, s)
+}
+
+// applyFieldAliases makes the documents the schema writes select the package's fields under
+// their aliases, see config.FieldConfig.Alias. A field of an implementation that two
+// implementations of an interface or union declare with different types, and that has no
+// alias, is given one (config.PackageConfig.AutoFieldAliases): GraphQL rejects the document
+// otherwise. It must run after the interfaces are narrowed. The returned function takes the
+// aliases off the shared schema again.
+func applyFieldAliases(s *schema.Schema, pkg *config.PackageConfig) (restore func()) {
+	s.Aliases = pkg
+	pkg.AutoFieldAliases = nil
+	pkg.ExistingFieldNames = nil
+
+	// A struct the package has keeps the names its fields decode under: an alias would change
+	// the code, which is what keeping hand-written code is for.
+	if pkg.GetDeriveFromExisting() && pkg.GetPreserveHandWritten() {
+		if existing, err := readPackageSources(pkg.GetDestinationPath()); err == nil {
+			pkg.ExistingFieldNames = existingFieldNames(s, existing)
+		}
+	}
+
+	if pkg.NoAutoFieldAliases {
+		return func() { s.Aliases = nil }
+	}
+
+	if conflicts := s.DetectFieldConflicts(pkg); len(conflicts) > 0 {
+		pkg.AutoFieldAliases = conflicts
+
+		for _, typeName := range slices.Sorted(mapKeys(conflicts)) {
+			log.WithFields(log.Fields{"package": pkg.Name, "type": typeName, "aliases": conflicts[typeName]}).Info("aliased fields that another implementation of the same interface declares with a different type")
+		}
+	}
+
+	return func() { s.Aliases = nil }
+}
+
+// existingFieldNames maps the name of each GraphQL type the existing code has a struct for
+// to the json names of the struct's fields.
+func existingFieldNames(s *schema.Schema, existing map[string][]byte) map[string]map[string]bool {
+	structs := codegen.StructJSONNames(existing)
+	out := map[string]map[string]bool{}
+
+	for _, t := range s.Types {
+		if names, ok := structs[t.GetName()]; ok && t.Kind == schema.KindObject {
+			out[t.Name] = names
+		}
+	}
+
+	return out
 }
 
 // getGeneratorConfigByName retrieve the *config.GeneratorConfig from the given set or errros.
@@ -352,7 +405,7 @@ func existingHasMethod(existing map[string][]byte, method, ctxMethod string) boo
 			continue
 		}
 
-		if _, ok, err := codegen.MethodDeclarations(src, method, ctxMethod); err == nil && ok {
+		if methodDeclared(src, method, ctxMethod) {
 			return true
 		}
 	}

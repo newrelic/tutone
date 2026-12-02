@@ -46,6 +46,24 @@ type TypeOverlay struct {
 	// by the schema, not by hand, and keeping the old shape would send the API a
 	// request it no longer accepts.
 	Skipped []string
+
+	// Accepted lists, as Type.GoName, the fields the schema changed (a list or a single
+	// value, another scalar or named type), whose change the package accepts
+	// (accept_type_changes): they are generated from the schema, and the report lists the
+	// change. It is empty unless the options ask for it.
+	Accepted []string
+}
+
+// TypeOverlayOptions are what DeriveTypeOverlayWith reads besides the two files.
+type TypeOverlayOptions struct {
+	// Aliases are the aliases the existing documents select fields under, see
+	// DocumentAliases. A struct field whose json name is an alias the documents use for a
+	// field the generated struct has under another name keeps that name, as the field's
+	// alias.
+	Aliases []DocumentAlias
+
+	// AcceptTypeChanges is the package's accept_type_changes.
+	AcceptTypeChanges bool
 }
 
 // fieldShape is how a struct field of a types file is spelled.
@@ -79,8 +97,25 @@ type fieldShape struct {
 // sets KeepRemovedFields, which keeps it. A field whose list-ness differs between the
 // files is not carried over; see Skipped.
 //
+// A field whose json name is an alias that the existing documents select the field of the
+// generated struct under (DocumentAliases), a field of the same Go name, is matched to it,
+// and records alias.
+//
+// With AcceptTypeChanges, a field the schema changed is not shaped like the existing one,
+// and is listed in Accepted instead: a field that changed between a list and a single
+// value, between builtin scalars of different families (string, a number, bool), or to a
+// struct, enum or scalar of the generated types that is another type than the existing
+// field's. Such a field is generated as the schema has it, with its pointer and omitempty.
+// A field the schema dropped is not one of them: keep_removed_fields keeps it as it does
+// without the option. Differences that are hand edits stay as derived.
+//
 // Both inputs must be valid Go. The overlay is the same for the same inputs.
 func DeriveTypeOverlay(existing, generated []byte) (*TypeOverlay, error) {
+	return DeriveTypeOverlayWith(existing, generated, TypeOverlayOptions{})
+}
+
+// DeriveTypeOverlayWith is DeriveTypeOverlay with options.
+func DeriveTypeOverlayWith(existing, generated []byte, opts TypeOverlayOptions) (*TypeOverlay, error) {
 	fset := token.NewFileSet()
 
 	oldFile, err := parser.ParseFile(fset, "existing.go", existing, parser.ParseComments)
@@ -95,6 +130,8 @@ func DeriveTypeOverlay(existing, generated []byte) (*TypeOverlay, error) {
 
 	d := &typeDeriver{
 		overlay:     &TypeOverlay{},
+		aliases:     opts.Aliases,
+		accept:      opts.AcceptTypeChanges,
 		fields:      map[string]map[string]*config.FieldConfig{},
 		oldDeclared: declaredTypes(oldFile),
 		newDeclared: declaredTypes(newFile),
@@ -110,6 +147,8 @@ func DeriveTypeOverlay(existing, generated []byte) (*TypeOverlay, error) {
 			d.compareStruct(name, old, newStructs[name])
 		}
 	}
+
+	d.matchSpelling(oldStructs, newStructs)
 
 	d.compareInterfaces(fset, oldFile, newFile)
 	d.compareScalars(oldFile, newFile)
@@ -145,6 +184,9 @@ type typeDeriver struct {
 	borrowed map[string]*borrowedType
 	// local is the set of types some matched field spells the same in both files.
 	local map[string]bool
+
+	aliases []DocumentAlias
+	accept  bool
 }
 
 func (d *typeDeriver) typeConfig(name string) *config.TypeConfig {
@@ -243,6 +285,47 @@ func (d *typeDeriver) skip(format string, args ...any) {
 	d.overlay.Skipped = append(d.overlay.Skipped, fmt.Sprintf(format, args...))
 }
 
+// matchSpelling gives a field the existing file does not have yet the Go name the
+// existing file spells its json name with elsewhere, when that is the one spelling it uses
+// and differs from the generated name only in letter case: a new owningTeamIds field is
+// OwningTeamIDs, as the package's other owningTeamIds fields are, not OwningTeamIds.
+func (d *typeDeriver) matchSpelling(oldStructs, newStructs map[string]*ast.StructType) {
+	spelled := map[string]map[string]bool{}
+
+	for _, st := range oldStructs {
+		for _, f := range fieldShapes(st) {
+			if spelled[f.json] == nil {
+				spelled[f.json] = map[string]bool{}
+			}
+
+			spelled[f.json][f.goName] = true
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(newStructs)) {
+		had := map[string]bool{}
+
+		if old, ok := oldStructs[name]; ok {
+			for _, f := range fieldShapes(old) {
+				had[f.json] = true
+			}
+		}
+
+		for _, f := range fieldShapes(newStructs[name]) {
+			names := spelled[f.json]
+			if had[f.json] || len(names) != 1 {
+				continue
+			}
+
+			for only := range names {
+				if only != f.goName && strings.EqualFold(only, f.goName) {
+					d.fieldConfig(name, f.json).GoName = only
+				}
+			}
+		}
+	}
+}
+
 // compareStruct matches the fields of one struct that both files declare.
 func (d *typeDeriver) compareStruct(typeName string, old, generated *ast.StructType) {
 	oldFields := fieldShapes(old)
@@ -259,9 +342,22 @@ func (d *typeDeriver) compareStruct(typeName string, old, generated *ast.StructT
 	for _, e := range oldFields {
 		g, ok := newByJSON[e.json]
 		if !ok {
-			if !newGoNames[e.goName] {
-				d.overlay.Removed = append(d.overlay.Removed, typeName+"."+e.goName)
+			// The documents select the field under an alias, and the struct tags it so.
+			if a, found := d.aliasedField(typeName, e, newFields); found {
+				g, ok = a, true
+
+				d.fieldConfig(typeName, a.json).Alias = e.json
+
+				e.json = a.json
 			}
+		}
+
+		if !ok {
+			if newGoNames[e.goName] {
+				continue
+			}
+
+			d.overlay.Removed = append(d.overlay.Removed, typeName+"."+e.goName)
 
 			continue
 		}
@@ -270,7 +366,11 @@ func (d *typeDeriver) compareStruct(typeName string, old, generated *ast.StructT
 			d.fieldConfig(typeName, e.json).GoName = e.goName
 		}
 
-		d.compareType(typeName, e, g)
+		// A field generated from the schema takes its omitempty from it as well: a bool with
+		// omitempty and no pointer could not send false.
+		if d.compareType(typeName, e, g) {
+			continue
+		}
 
 		if e.omitEmpty != g.omitEmpty {
 			omit := e.omitEmpty
@@ -279,23 +379,54 @@ func (d *typeDeriver) compareStruct(typeName string, old, generated *ast.StructT
 	}
 }
 
-// compareType records what makes the generated type of a field the existing one.
-func (d *typeDeriver) compareType(typeName string, e, g fieldShape) {
+// aliasedField finds the generated field that the existing field is, when the existing
+// field's json name is an alias the documents select that field under: the generated
+// struct has a field of the same Go name under the name the alias is for.
+func (d *typeDeriver) aliasedField(typeName string, e fieldShape, generated []fieldShape) (fieldShape, bool) {
+	for _, g := range generated {
+		if g.goName != e.goName || g.json == e.json {
+			continue
+		}
+
+		for _, a := range d.aliases {
+			if a.Alias == e.json && a.Field == g.json && (a.Type == "" || strings.EqualFold(a.Type, typeName)) {
+				return g, true
+			}
+		}
+	}
+
+	return fieldShape{}, false
+}
+
+func (d *typeDeriver) accepted(typeName, goName string) {
+	d.overlay.Accepted = append(d.overlay.Accepted, typeName+"."+goName)
+}
+
+// compareType records what makes the generated type of a field the existing one. It
+// reports whether the field is one the package accepts the schema's change to: it is
+// generated as the schema has it, with none of the existing field's shape.
+func (d *typeDeriver) compareType(typeName string, e, g fieldShape) bool {
 	if e.typ == g.typ {
 		if base := baseType(g.typ); !strings.Contains(base, ".") {
 			d.local[base] = true
 		}
 
-		return
+		return false
 	}
 
 	ePrefix, eBase := splitType(e.typ)
 	gPrefix, gBase := splitType(g.typ)
 
 	if strings.Count(ePrefix, "[]") != strings.Count(gPrefix, "[]") {
+		if d.accept {
+			d.accepted(typeName, e.goName)
+
+			return true
+		}
+
 		d.skip("%s.%s: the schema changed it between a list and a single value (%s, generated %s)", typeName, e.goName, e.typ, g.typ)
 
-		return
+		return false
 	}
 
 	switch {
@@ -311,9 +442,43 @@ func (d *typeDeriver) compareType(typeName string, e, g fieldShape) {
 
 		b.qualified[eBase] = true
 		b.uses = append(b.uses, borrowedUse{typeName: typeName, jsonName: e.json, goType: e.typ})
+	case d.accept && d.schemaChanged(eBase, gBase):
+		d.accepted(typeName, e.goName)
+
+		return true
 	default:
 		d.fieldConfig(typeName, e.json).GoType = e.typ
 	}
+
+	return false
+}
+
+// schemaChanged reports whether the existing base type of a field differs from the generated
+// one because the schema gave the field another type, not because the type was edited by
+// hand: both are builtin scalars of different families, or both are declared by the generated
+// file, which writes only what the schema has, and are not the same type. A hand-written type,
+// one taken from another package, or a builtin where the schema has a named type, is an edit.
+func (d *typeDeriver) schemaChanged(existing, generated string) bool {
+	if e, g := scalarFamily(existing), scalarFamily(generated); e != "" || g != "" {
+		return e != "" && g != "" && e != g
+	}
+
+	return existing != generated && d.newDeclared[existing] && d.newDeclared[generated]
+}
+
+// scalarFamily groups the builtin scalar types of Go by what they hold: string, number or
+// bool. It is empty for any other type.
+func scalarFamily(t string) string {
+	switch t {
+	case "string":
+		return "string"
+	case "bool":
+		return "bool"
+	case "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64":
+		return "number"
+	}
+
+	return ""
 }
 
 // isBorrowedFrom reports whether existing is generated qualified with a package name.
@@ -590,6 +755,10 @@ func fillTypeConfig(dst *config.TypeConfig, o config.TypeConfig) {
 
 		if x.GoName == "" {
 			x.GoName = f.GoName
+		}
+
+		if x.Alias == "" {
+			x.Alias = f.Alias
 		}
 	}
 }
@@ -1613,7 +1782,7 @@ func DeriveOperationOverlay(existingAPIGo, generatedAPIGo []byte, pkg config.Pac
 	var methods []string
 
 	for name, fn := range generated.funcs {
-		if fn.Recv != nil && !claimed[name] && !strings.HasSuffix(name, "WithContext") {
+		if fn.Recv != nil && !claimed[name] && !strings.HasSuffix(name, "WithContext") && !isAdditionalArgumentsMethod(generated, name) {
 			methods = append(methods, name)
 		}
 	}
@@ -1684,6 +1853,16 @@ func DeriveOperationOverlay(existingAPIGo, generatedAPIGo []byte, pkg config.Pac
 	}
 
 	return overlay, nil
+}
+
+// isAdditionalArgumentsMethod reports whether name is the second method of a mutation with
+// additional_arguments_method: the file has the method of the same name without the suffix.
+// It takes every argument of the schema by design, so no signature of an existing method is
+// derived for it.
+func isAdditionalArgumentsMethod(f *parsedAPIFile, name string) bool {
+	base, ok := strings.CutSuffix(name, config.AdditionalArgumentsSuffix)
+
+	return ok && f.funcs[base] != nil
 }
 
 func overlayNilIfEmpty(m map[string]string) map[string]string {
@@ -1827,10 +2006,12 @@ func overlayEqualStrings(a, b []string) bool {
 	return true
 }
 
-// UpdateExistingMethods names the methods of the existing client file whose signature a
+// UpdateExistingMethods names the declarations of the existing client file whose signature a
 // change is wanted for: the methods of each mutation and endpoint of pkg that sets
-// update_existing, as "Receiver.Method" with their WithContext variants. It is the
-// updateExisting argument of ReviewExisting.
+// update_existing, and the second methods of additional_arguments_method that are generated
+// again, as "Receiver.Method" with their WithContext variants, and the constants
+// that hold their documents. It is the updateExisting argument of ReviewExisting, and the
+// names that are not kept as hand edits, since the whole operation is generated again.
 func UpdateExistingMethods(existingAPIGo []byte, pkg config.PackageConfig) (map[string]bool, error) {
 	out := map[string]bool{}
 
@@ -1839,6 +2020,14 @@ func UpdateExistingMethods(existingAPIGo []byte, pkg config.PackageConfig) (map[
 	for _, m := range pkg.Mutations {
 		if m.UpdateExisting {
 			wanted = append(wanted, "mutation:"+m.Name)
+		}
+
+		// The second method of additional_arguments_method that is generated again: the
+		// declaration the key asks for, not a change to an existing one.
+		if m.AdditionalMethod != nil {
+			for _, f := range m.AdditionalMethod.Regenerated {
+				wanted = append(wanted, "mutation:"+regexp.QuoteMeta(f+config.AdditionalArgumentsSuffix))
+			}
 		}
 	}
 
@@ -1869,6 +2058,11 @@ func UpdateExistingMethods(existingAPIGo []byte, pkg config.PackageConfig) (map[
 
 			if (kind == "method" && pattern == name) || (kind == "mutation" && matchesMutation(pattern, base)) {
 				out[recv+"."+name] = true
+
+				// The document goes with the method: it has to declare what the method sends.
+				if c := existing.queryConstName(base, base+"WithContext"); c != "" {
+					out[c] = true
+				}
 			}
 		}
 	}
@@ -2096,6 +2290,31 @@ func StructFieldsDiffer(existing, generated map[string][]byte, name string) bool
 	}
 
 	return !slices.Equal(e, g)
+}
+
+// StructJSONNames maps each struct type of the sources, by its Go name, to the json names of
+// its fields.
+func StructJSONNames(files map[string][]byte) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+
+	for _, file := range slices.Sorted(keysOf(files)) {
+		f, err := parser.ParseFile(token.NewFileSet(), file, files[file], parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+
+		for name, st := range structTypes(f) {
+			names := map[string]bool{}
+
+			for _, sh := range fieldShapes(st) {
+				names[sh.json] = true
+			}
+
+			out[name] = names
+		}
+	}
+
+	return out
 }
 
 // structShapes maps each struct type of the sources to its fields, one entry each, as

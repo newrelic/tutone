@@ -22,6 +22,7 @@ client_type_name: string, optional                  # Receiver type of the gener
 preserve_hand_written: bool, optional               # Default true. See "Hand-written code in generated files" below
 derive_from_existing: bool, optional                # Default true. When the package's files exist, read them and configure the generation so hand edits survive it. See "Deriving from the existing code" below
 keep_removed_fields: bool, optional                 # Default false. Keep the struct fields and enum values the existing types file has and the schema no longer lists, each marked with a note that the schema does not list it. Needs preserve_hand_written. See "Fields and values the schema dropped" below
+accept_type_changes: bool, optional                 # Default false. Accept the changes the schema made to existing types (a field that became a list or a single value, took another scalar or named type): they are generated from the schema and listed as accepted_changes in the report, instead of failing as changed_existing. Code that uses them has to be updated. See "Accepting schema type changes" below
 optional_input_pointers: bool, optional              # Default true. Generate a nullable, non-list input-object field of an input type as a pointer, so an unset one is left out of the request. A field's own `pointer: false` wins. See "Optional nested inputs" below
 
 # Queries schema: The GraphQL queries you want to generate code for. Requires the `nerdgraphclient` generator.
@@ -37,6 +38,7 @@ queries: []object, optional
         argument_go_types: object, optional         # Map of GraphQL argument name to the Go type of its parameter, e.g. cursor: "*string". An unknown name is an error
         rename_arguments: object, optional          # Map of GraphQL argument name to Go parameter name. An unknown name is an error
         update_existing: bool, optional             # Take the signature the schema gives this endpoint now, as configured here, instead of keeping the existing method's parameters. See "Existing method signatures" below
+        additional_arguments_method: bool, optional # The schema has gained arguments on an endpoint the package has a method for: leave that method as it is and generate <Method>WithAdditionalArguments that takes every argument. See "New arguments on an existing method" below
         include_optional_arguments: bool, optional  # Declare every optional argument in the query and take each as a pointer (a slice for a list) a caller can leave unset; an unset one is not sent. For endpoints a package adds: it changes parameter types. See "Optional arguments" below
         context_method_name: string, optional       # Name of the context.Context variant for templates that generate one. Default: method_name + "WithContext". Example: "GetDestinationsWithContextAccount"
         include_implementations: []string, optional # Keep only these implementations of the interface this endpoint returns, for this package only
@@ -54,6 +56,7 @@ mutations: []object, optional
     include_optional_arguments: bool, optional      # Take each optional argument as a pointer (a slice for a list) a caller can leave unset; an unset one is not sent. For mutations a package adds: it changes parameter types. See "Optional arguments" below
     rename_arguments: object, optional              # Map of GraphQL argument name to Go parameter name. Go keywords get a safe name automatically ("type" becomes "typeArg"); this chooses a different one. An unknown name is an error
     update_existing: bool, optional                 # Take the signature the schema gives this mutation now, as configured here, instead of keeping the existing method's parameters. See "Existing method signatures" below
+    additional_arguments_method: bool, optional     # The schema has gained arguments on a mutation the package has a method for: leave that method as it is and generate <Method>WithAdditionalArguments that takes every argument. See "New arguments on an existing method" below
     keep_existing: bool, optional                   # Do not generate this mutation: its method and query constant stay in the file as hand-written code. See "Hand-written code in generated files" below
 
 # Types schema: The GraphQL types to use for generating Go types. Requires the `typegen` generator
@@ -74,6 +77,7 @@ types: []object, optional
         omitempty: bool, optional                   # true adds, false removes, `omitempty` on this field's struct tags
         go_type: string, optional                   # Replaces the whole Go type, slice and pointer markers included
         go_name: string, optional                   # Replaces the Go field name
+        alias: string, optional                     # Selects the field as "<alias>: <field>" in every document that selects it of this type, and names its json tag so. For a field two implementations of an interface declare with different types. See "Field aliases" below
 ```
 
 ### Unknown keys
@@ -129,16 +133,20 @@ in one pass as before.
 2. Pass 1 generates with the configured options into a copy of the package directory. Nothing in the real
    directory changes.
 3. The existing `types.go` and `*_api.go` are compared with the pass 1 output. This gives, for the types, the
-   pointer, `omitempty`, `go_type` and `go_name` of fields, types the package takes from another package
+   pointer, `omitempty`, `go_type`, `go_name` and `alias` of fields, types the package takes from another package
    (`skip_type_create` with `field_type_override`), scalars (`create_as`) and `keep_removed_fields`; for the
    methods, `exclude_arguments`, `argument_go_types` and `rename_arguments` (see "Existing method signatures").
 4. Pass 2 generates with the derived config into another copy. `ReviewExisting` compares its output with the
    existing code and names the declarations to keep (see `generate --report`). A declaration it names that
    equals what the template alone writes, without the rewrites that options ask for, is generator output of
    before the option was set, not a hand edit, and is not kept.
-5. Pass 3 generates into the package directory with the derived config and the names to keep. The guard comments
-   of the existing code (DO NOT, NOTE:, breaking change, Tutone, ...) are then carried onto the regenerated
-   declarations; those that cannot be placed are reported as `lost_comments`.
+5. Pass 3 generates into the package directory with the derived config and the names to keep. The hand-written
+   comments of the existing code are then carried onto the regenerated declarations; those that cannot be placed
+   are reported as `lost_comments`. Carried are: guard comments (DO NOT, NOTE:, breaking change, Tutone, ...) and
+   `Deprecated:` notices, which keep a paragraph of their own so Go tools still see them; lines added by hand
+   below a description, also when the schema rewords that description (a line like none of the generated ones
+   follows lines like them); comments set apart from a declaration by a blank line, which the generator never
+   writes; and notes added below the `Code generated` header of a file.
 
 An operation of the package that the schema has but cannot resolve the types of, while the package already has
 its method, is kept as it is, with a warning, and is listed in `kept` with the reason `not in the schema the
@@ -200,12 +208,50 @@ sets. An argument that is only in the explicit config is not touched.
 
 A signature that should change on purpose is a deliberate edit: set `update_existing: true` on that mutation
 or endpoint and the existing method no longer fixes its parameters, so the schema and the explicit options
-decide. A new method, which the file does not have yet, always takes the schema's signature. Together with
+decide. The method, its `WithContext` variant and the constant holding its GraphQL document are then all
+generated again, so the document declares every variable the method sends; nothing of the operation is kept as
+a hand edit, including a hand-shaped document. Callers of the method have to change with it (client-go's own
+tests and Terraform among them), so for new arguments prefer `additional_arguments_method` below.
+A new method, which the file does not have yet, always takes the schema's signature. Together with
 `keep_existing` it has no effect (the method is not generated), and loading the config logs a warning.
 
 The types of the arguments of every configured endpoint are generated, as they are for a mutation, except an
 argument listed in `exclude_arguments`. A signature that does change therefore never names a type the package
 does not declare.
+
+### New arguments on an existing method
+
+When the schema adds arguments to an operation the client already has, changing the method breaks its callers.
+Set `additional_arguments_method: true` on the mutation or endpoint instead. The existing method, its `WithContext`
+variant and its document stay exactly as they are, and Tutone also generates
+
+- `<Method>WithAdditionalArguments` and `<Method>WithAdditionalArgumentsWithContext`, taking every argument of the
+  schema: a required argument as a value, an optional one as a pointer (a slice for a list) that is left out of the
+  request when unset, as with `include_optional_arguments`;
+- a document of its own (`<Method>WithAdditionalArgumentsMutation`, or `get<Method>WithAdditionalArgumentsQuery`), and the
+  same return type. A mutation's document returns the result under an alias of the method's name, so the response
+  type decodes it.
+
+`<Method>` is the Go name of the method the package has, including a `method_name` such as `GetDestinationsAccount`.
+This is the shape client-go already has by hand in `GetManagedAccountsWithAdditionalArguments`. `exclude_arguments`,
+`rename_arguments` and `argument_go_types` of the entry apply to the new method; what is derived from the existing
+method does not, so the new method does not lose the new arguments.
+
+The key does nothing, with a warning, for an operation the package has no method for yet (the normal method is
+generated), and together with `update_existing` or `keep_existing`.
+
+A `<Method>WithAdditionalArguments` that a Tutone-generated file declares (one marked
+`Code generated ... DO NOT EDIT`, such as `<package>_api.go` from an earlier run) is generator output, so it is
+generated again from the schema on every run, exactly like a new one: when the schema gains more arguments later, the
+method, its `WithContext` variant and its document take them, and an optional one is still left out of the request
+when unset. The review does not report these declarations as changed existing code or keep them as hand edits; the
+base method and every other existing declaration are reviewed as before, and the base method never changes. A
+`<Method>WithAdditionalArguments` declared in a hand-written file (no generated marker, such as client-go's
+`GetManagedAccountsWithAdditionalArguments` in `accountmanagement_api_.go`) is kept as it is and nothing is generated
+for it, so no name is declared twice and the arguments the schema adds later are not in it. In the `--report` the
+entry of `derived.additional_arguments_methods` has `"regenerated": true` for a method that was generated again. The
+package must derive from its existing code (`derive_from_existing`, the default), or the existing method is
+regenerated with the new arguments too.
 
 ### Review of hand edits: `generate --report`
 
@@ -237,14 +283,19 @@ The report has one entry for each package generated, by package name:
     body) with an alias, a named fragment or fragment spread, a directive, an operation variable, or a field
     argument that the generated document does not have, or a variable that is non-null (`Int!`, `[ID!]!`)
     where the generated document has it nullable: the existing document is stricter than the schema, which is
-    a hand edit. The schema making a variable required, the reverse, is not.
+    a hand edit. The schema making a variable required, the reverse, is not. A selection set that leaves out a
+    field a struct of the existing package already declares, next to every field the selection does select, is
+    a hand edit too: the field was known when the document was written, and left out of it (a field no struct
+    has yet is one the schema added since, and the generated document selects it). Promoting the operation again
+    with `update_existing` writes the full selection.
   - an operation of the package that the schema has but does not have the types of (the generation key sees a
     smaller schema than the code was made from), when the package already has its method: the method, its
     `WithContext` variant and the constant with its document. This is a warning, not an error, and the reason
     is `not in the schema the generation key sees`. An operation the package does not have yet, and the
     schema cannot resolve, is still an error.
 
-  Documents are compared by structure, not by text. A field added to or removed from a selection set, an
+  Documents are compared by structure, not by text. A field added to or removed from a selection set (other
+  than a field left out that the package's types declare, above), an
   inline fragment for an implementation the schema added or dropped, a description or comment, formatting,
   whether the schema made a variable required, and anything the generated document has that the existing one lacks, are the
   schema or the generator's settings moving, and are not reported. In a body, these are not differences either:
@@ -259,14 +310,17 @@ The report has one entry for each package generated, by package name:
   Run on the output of a generation that was not told to keep them. In a run that already keeps a declaration
   the existing and the generated text are the same, and it is not listed.
 - `kept_reasons` says why, for each name in `kept`.
-- `carried_comments` (`where`, `text`) and `lost_comments` (`where`, `text`, `reason`) are the guard comments of
-  the existing code that were put on the regenerated declarations and those that could not be. Both are always
+- `carried_comments` (`where`, `text`) and `lost_comments` (`where`, `text`, `reason`) are the hand-written
+  comments of the existing code (see pass 3 above) that were put on the regenerated declarations and those that
+  could not be. Both are always
   arrays. A declaration that is kept whole keeps its comments, so none of them is lost.
 - `changed_existing` is the safety net: every exported declaration the existing code has whose signature, struct
   field type or `json` tag is different in the generated code, or is no longer declared (`after` is empty).
   `name` is a type, function, const or var, `Receiver.Method`, `Type.Field` or, for the members of an enum's
   `<Name>Types` variable, `Var.Member`. Parameter names are not compared, and nor is the order of the fields.
   A field or member the schema added is not a change.
+- `accepted_changes` lists, in the same form as `changed_existing` (`name`, `before`, `after`), the changes the
+  package accepted with `accept_type_changes`, see "Accepting schema type changes". It is always an array.
 
 Test files are not read. A package directory that does not exist yet has nothing to compare.
 
@@ -306,6 +360,66 @@ tutone writes, `// <Name> - <description>` (for an interface type `<Name>Interfa
 the same note follows it as its own paragraph, after an empty `//` line, and the type is listed in the log line of
 what was kept. A declaration written by hand (another doc form, or none), one marked `DO NOT DELETE` or
 `DO NOT REGENERATE`, and one set to `keep_existing: true` are left as they are.
+
+### Field aliases
+
+GraphQL rejects a selection in which two implementations of an interface (or members of a union) declare a field
+of the same name with different types, nullability and list-ness included: `managedEntityType` is nullable on one
+implementation and non-null on another, so both cannot select it as `managedEntityType`. The field of one of them
+has to be selected under an alias, `agentConfigurationManagedEntityType: managedEntityType`, and the struct is
+tagged with the alias, since that is the name the response has.
+
+`alias` on a type's field (`types: [{name: ..., fields: [{name: managedEntityType, alias: ...}]}]`) does both for
+that field of that type, in every document the package writes that selects it, and in the `json` tag and the key
+the decoder of an interface-typed field reads. The alias must be a GraphQL name that is not the name of a field of
+the type. Where it comes from, first match wins:
+
+1. The config.
+2. The existing code, when the package derives from it: a struct field whose `json` name is not the schema's, but
+   an alias that a document of the package selects the field of the same Go name under (`<alias>: <field>`,
+   inside the selection of that type when a type condition says so). That is how a hand-made alias survives a
+   regeneration, as `alias` in `derived.types`.
+3. The generation, for a conflict in a document it writes: it looks at the implementations of each interface or
+   union the package's endpoints and mutations select (after `include_implementations`, within
+   `max_query_field_depth` and without `exclude_fields`), and for a field that the implementations declare with
+   different types, the last implementation to select it keeps the name and each earlier one whose type differs
+   gets the alias `<implementation><Field>` in lower camel case. The implementation name is without the words it
+   shares at the start with the interface and without an `Entity` suffix:
+   `EntityManagementAgentConfigurationEntity.managedEntityType` becomes `agentConfigurationManagedEntityType`. A
+   field of a struct the existing code already has, under its own name, is not aliased, since that would change
+   the code; the implementations that are new take the alias. Only a conflict between fields that are scalars,
+   enums, lists or objects of different shape is found. What two objects of the same shape select inside is not.
+
+A document of the existing code that selects the aliased field is no longer kept as a hand edit for it, since the
+generator writes the same alias.
+
+### Accepting schema type changes
+
+A regeneration that derives from the existing code keeps a hand edit of a field (its pointer, `omitempty`,
+`go_type`, ...) and refuses a change the schema made to it, because it changes what code that uses the type
+compiles against. The change is reported as `changed_existing`, and a package whose `changed_existing` is not
+empty cannot be updated.
+
+With `accept_type_changes: true` on the package, an existing type whose schema shape changed is generated from
+the schema for the fields that changed, pointer and `omitempty` included, and the rest of the type keeps what was
+derived (pointer, `omitempty`, `go_type`, `go_name`, `alias`):
+
+- a field that changed between a list and a single value;
+- a field whose builtin scalar type changed family (string, number, bool) or whose struct, enum or scalar type
+  of the generated types changed to another one. Another number type, a type of the package's own or from
+  another package, a builtin where the schema has a named type, and a pointer are hand edits and stay.
+
+A field the schema dropped is not one of them: `keep_removed_fields` decides whether it is kept, with or without
+this key, so accepting the type change of one field does not remove other fields that code may use.
+
+The changes are listed in the report as `accepted_changes`, each as `Type.Field` with the `before` and `after`
+of the declaration, and not as `changed_existing`. They break code that uses the fields: the report is what the
+update has to tell its reviewers. A change that is not one of these still fails as `changed_existing`. The key
+has no effect on a package without existing code, or one that does not derive from it.
+
+The key is meant for one update. Left in `.tutone.yml`, it accepts every later schema change to the package's
+types without anyone asking, so remove it once the update is generated; the Jenkins job does that before it
+commits.
 
 ### Optional arguments
 
