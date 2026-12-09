@@ -251,6 +251,8 @@ func GenerateGoMethodQueriesForPackage(s *schema.Schema, genConfig *config.Gener
 						method.ContextMethodName = endpoint.ContextMethodName
 					}
 
+					method.Description = withDeprecation(method.Description, field, method.MethodName, pkgConfig)
+
 					methods = append(methods, method)
 				}
 			}
@@ -466,6 +468,7 @@ func generatedMutations(s *schema.Schema, pkgConfig *config.PackageConfig) ([]ge
 				IncludeOptional: pkgMutation.IncludeOptionalArguments,
 			})
 			method.QueryString = s.GetQueryStringForMutation(&field, pkgMutation)
+			method.Description = withDeprecation(method.Description, field, method.Name, pkgConfig)
 			setReturnAlias(&method)
 
 			if err := checkUniqueParameters(method); err != nil {
@@ -502,6 +505,7 @@ func additionalArgumentsMutation(s *schema.Schema, field schema.Field, pkgConfig
 	})
 
 	method.Name += config.AdditionalArgumentsSuffix
+	method.Description = withDeprecation(method.Description, field, method.Name, pkgConfig)
 
 	cfg.ExcludeArguments = add.ExcludeArguments
 	method.QueryString = s.GetQueryStringForMutationAs(&field, cfg, lowerFirst(field.Name)+config.AdditionalArgumentsSuffix)
@@ -509,6 +513,27 @@ func additionalArgumentsMutation(s *schema.Schema, field schema.Field, pkgConfig
 	setReturnAlias(&method)
 
 	return method
+}
+
+// withDeprecation adds to the description of a method the "Deprecated:" paragraph that Go
+// tools read, when the schema marks the operation @deprecated. Only a method the package
+// does not have yet gets it: the doc comment of an existing method is not touched.
+func withDeprecation(description string, field schema.Field, methodName string, pkgConfig *config.PackageConfig) string {
+	if !field.IsDeprecated || pkgConfig.HasExistingMethod(methodName) {
+		return description
+	}
+
+	reason := strings.Join(strings.Fields(field.DeprecationReason), " ")
+	if reason == "" {
+		reason = "this operation is marked as deprecated in the NerdGraph schema."
+	}
+
+	note := "// Deprecated: " + reason
+	if description == "" {
+		return note
+	}
+
+	return description + "\n//\n" + note
 }
 
 // setReturnAlias gives a method whose return type is not an exported identifier an
@@ -1181,7 +1206,7 @@ func getStructField(f schema.Field, pkgConfig *config.PackageConfig, parentType 
 
 	fc := getTypeConfig(parentType.Name, pkgConfig.Types).GetFieldConfig(f.Name)
 
-	if optionalInputPointer(f, field, pkgConfig, parentType, fc) {
+	if optionalInputPointer(f, field, pkgConfig, parentType, fc) || optionalScalarPointer(f, field, pkgConfig, parentType, fc) {
 		field.Type = "*" + field.Type
 	}
 
@@ -1217,6 +1242,73 @@ func optionalInputPointer(f schema.Field, field GoStructField, pkgConfig *config
 	}
 
 	return true
+}
+
+// optionalScalarPointer reports whether the field is an optional scalar of an input type that
+// has to be a pointer for its zero value to be sent: a nullable boolean or number, or a
+// nullable list of scalars. A value with omitempty is left out when it is false or 0, and a
+// nil or empty list is left out, so the caller could never send them. A pointer is left out
+// only when nil, and a pointer to an empty list is sent as [].
+//
+// A string is left as it is, as is an ID (which is generated as an int), a scalar that is
+// not a plain Go number or boolean (a time, a map), and an enum. It is governed by the
+// package's optional_scalar_pointers option, and a field's own `pointer: false` or `go_type`
+// wins.
+func optionalScalarPointer(f schema.Field, field GoStructField, pkgConfig *config.PackageConfig, parentType *schema.Type, fc *config.FieldConfig) bool {
+	if !pkgConfig.OptionalScalarPointersEnabled() || parentType == nil || parentType.Kind != schema.KindInputObject {
+		return false
+	}
+
+	if !f.Type.IsNullable() || field.IsInterface || strings.HasPrefix(field.Type, "*") {
+		return false
+	}
+
+	if fc != nil && (fc.GoType != "" || (fc.Pointer != nil && !*fc.Pointer)) {
+		return false
+	}
+
+	kinds := f.Type.GetKinds()
+	if len(kinds) == 0 || kinds[len(kinds)-1] != schema.KindScalar {
+		return false
+	}
+
+	// Only a field that is left out when empty needs the pointer: a field without omitempty is
+	// sent as it is, an empty list as [].
+	omitEmpty := strings.Contains(field.Tags, ",omitempty")
+	if fc != nil && fc.OmitEmpty != nil {
+		omitEmpty = *fc.OmitEmpty
+	}
+
+	if !omitEmpty {
+		return false
+	}
+
+	if f.Type.IsList() {
+		return field.IsList && strings.HasPrefix(field.Type, "[]")
+	}
+
+	return !field.IsList && f.Type.GetTypeName() != "ID" && numericOrBoolGoType(field.Type, f.Type.GetTypeName(), pkgConfig)
+}
+
+// numericOrBoolGoType reports whether goType, the type a field of the GraphQL scalar named
+// scalarName is written with, is a boolean or a number: one of Go's, or the scalar's own
+// declaration in the package when its create_as is one.
+func numericOrBoolGoType(goType, scalarName string, pkgConfig *config.PackageConfig) bool {
+	if builtinNumericOrBool[goType] {
+		return true
+	}
+
+	if tc := getTypeConfig(scalarName, pkgConfig.Types); tc != nil && !tc.SkipTypeCreate && tc.FieldTypeOverride == "" {
+		return builtinNumericOrBool[tc.CreateAs]
+	}
+
+	return false
+}
+
+var builtinNumericOrBool = map[string]bool{
+	"bool": true, "int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
+	"float32": true, "float64": true,
 }
 
 var tagValueRe = regexp.MustCompile(`(\w+:"[^",]*)(,[^"]*)?"`)

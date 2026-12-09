@@ -66,6 +66,15 @@ func generateDerived(pkg config.PackageConfig, cfg *config.Config, s *schema.Sch
 		return err
 	}
 
+	unreachable, err := pruneUnreachableNewTypes(pkg.GetDestinationPath(), &pkg, existing)
+	if err != nil {
+		return fmt.Errorf("package %s: dropping unreachable generated types: %w", pkg.Name, err)
+	}
+
+	if len(unreachable) > 0 {
+		log.WithFields(log.Fields{"package": pkg.Name, "types": unreachable}).Info("dropped generated types that nothing in the package reaches")
+	}
+
 	dropped, err := pruneUnusedNewTypes(pkg.GetDestinationPath(), existing)
 	if err != nil {
 		return fmt.Errorf("package %s: dropping unused generated types: %w", pkg.Name, err)
@@ -110,6 +119,7 @@ func generateDerived(pkg config.PackageConfig, cfg *config.Config, s *schema.Sch
 	p.ChangedExisting = append([]codegen.ChangedDecl{}, review.ChangedExisting...)
 	p.AcceptedChanges = append([]codegen.ChangedDecl{}, review.AcceptedChanges...)
 	p.DroppedUnusedTypes = dropped
+	p.DroppedUnreachableTypes = unreachable
 	p.CarriedComments = carried
 	p.LostComments = lost
 
@@ -1141,6 +1151,9 @@ type PackageReport struct {
 	// DroppedUnusedTypes are the unexported types the generation wrote and removed again
 	// because nothing in the package uses them.
 	DroppedUnusedTypes []string `json:"dropped_unused_types,omitempty"`
+	// DroppedUnreachableTypes are the exported types the generation wrote and removed again
+	// because nothing in the package reaches them, and the package did not have them before.
+	DroppedUnreachableTypes []string `json:"dropped_unreachable_types,omitempty"`
 	// CarriedComments are the guard comments of the existing code that were put on the
 	// regenerated declarations they belonged to.
 	CarriedComments []CommentReport `json:"carried_comments"`

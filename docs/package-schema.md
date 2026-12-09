@@ -23,6 +23,7 @@ preserve_hand_written: bool, optional               # Default true. See "Hand-wr
 derive_from_existing: bool, optional                # Default true. When the package's files exist, read them and configure the generation so hand edits survive it. See "Deriving from the existing code" below
 keep_removed_fields: bool, optional                 # Default false. Keep the struct fields and enum values the existing types file has and the schema no longer lists, each marked with a note that the schema does not list it. Needs preserve_hand_written. See "Fields and values the schema dropped" below
 accept_type_changes: bool, optional                 # Default false. Accept the changes the schema made to existing types (a field that became a list or a single value, took another scalar or named type): they are generated from the schema and listed as accepted_changes in the report, instead of failing as changed_existing. Code that uses them has to be updated. See "Accepting schema type changes" below
+optional_scalar_pointers: bool, optional            # Default: on when the generation keeps the shape of the fields the package already has (derive_from_existing and preserve_hand_written), off otherwise. Generate a nullable boolean, number or list of scalars of an input type as a pointer, so false, 0 and an empty list can be sent. See "Optional scalar inputs" below
 optional_input_pointers: bool, optional              # Default true. Generate a nullable, non-list input-object field of an input type as a pointer, so an unset one is left out of the request. A field's own `pointer: false` wins. See "Optional nested inputs" below
 
 # Queries schema: The GraphQL queries you want to generate code for. Requires the `nerdgraphclient` generator.
@@ -253,6 +254,13 @@ entry of `derived.additional_arguments_methods` has `"regenerated": true` for a 
 package must derive from its existing code (`derive_from_existing`, the default), or the existing method is
 regenerated with the new arguments too.
 
+### Deprecated operations
+
+A mutation or query endpoint that the schema marks `@deprecated` gets a paragraph of its own at the end of the doc
+comment of its method (and of its `WithContext` variant): `// Deprecated: <the schema's reason>`, so that Go tools
+and linters report its use. Only a method the package does not have yet gets it; the comment of an existing method
+is left as it is.
+
 ### Review of hand edits: `generate --report`
 
 `tutone generate --report <file>` writes a JSON report of what the run did to the code that was already there.
@@ -387,7 +395,9 @@ the type. Where it comes from, first match wins:
    shares at the start with the interface and without an `Entity` suffix:
    `EntityManagementAgentConfigurationEntity.managedEntityType` becomes `agentConfigurationManagedEntityType`. A
    field of a struct the existing code already has, under its own name, is not aliased, since that would change
-   the code; the implementations that are new take the alias. Only a conflict between fields that are scalars,
+   the code; the implementations that are new take the alias. The same goes for a type whose response the package
+   does not decode into a struct of its own, one that `skip_type_create` leaves to another package
+   (`entities.DashboardEntityOutline`): that struct reads the plain name, so its field is not aliased. Only a conflict between fields that are scalars,
    enums, lists or objects of different shape is found. What two objects of the same shape select inside is not.
 
 A document of the existing code that selects the aliased field is no longer kept as a hand edit for it, since the
@@ -553,6 +563,34 @@ tag keeps `omitempty`, which now omits a nil pointer. A field's own `pointer: fa
 The rule changes the type of a field that is a value today: callers that set it must take the address. When the
 types file the package regenerates already declares the field, the shape it has there is kept, so an existing
 field is not changed by this option.
+
+### Optional scalar inputs
+
+A nullable boolean or number of an input type that is generated as a value with `omitempty`, `Active bool` with
+`json:"active,omitempty"`, can never send `false` or `0`: the encoder leaves them out. With `optional_scalar_pointers`
+on, a field is generated as a pointer (`Active *bool`, `Height *int`, `Ttl *float64`) when all of these hold:
+
+- the field belongs to an INPUT_OBJECT type and its GraphQL type is nullable,
+- its json tag has `omitempty`,
+- it is a Boolean, an Int, a Float, or a custom scalar that the package creates as a Go number or bool (`create_as`)
+  or overrides with one (`field_type_override`), and not an ID, a string, an enum or a type from another package, or
+- it is a list of scalars of any kind, which is then a pointer to the slice (`ExcludeResourceTypes *[]string`),
+  so an empty list is sent as `[]`.
+
+A field's own `pointer: false`, `omitempty: false` or `go_type` wins. The default is on only for a generation that
+keeps the shape of the fields the package already has: a field the existing types file declares keeps the shape it
+has there (it is derived as a `go_type`), so only a field that is new gets the pointer. Set the option to `true` or
+`false` to decide for a package, whether or not it derives from its existing code.
+
+### Types nothing reaches
+
+The types of a package are expanded from every type that has a field named like a configured endpoint, wherever in
+the schema that type is, and from the whole of each type a method returns, so a generation can write a type, with
+the types it uses, that no method, argument, response or other type of the package refers to. An exported type that
+the generation wrote, that the existing code did not declare, that the package's `types:` entries do not name and
+that nothing in the package reaches is removed again, with its methods, its enum table, its `Unmarshal<Type>Interface`
+function and the imports only it needed. A use in a hand-written file, a test file or a kept declaration reaches a
+type. A type the existing code declares is never removed. The names are in `dropped_unreachable_types` of the report.
 
 ### Other generation rules
 

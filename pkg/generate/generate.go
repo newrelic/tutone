@@ -2,6 +2,9 @@ package generate
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"slices"
 	"strings"
@@ -107,6 +110,9 @@ func generateAndReview(packageName string, cfg *config.Config, s *schema.Schema,
 		return fmt.Errorf("reading the existing code of package %s: %w", packageName, err)
 	}
 
+	pkg.ExistingMethods = declaredMethodNames(existing)
+	pkg.KeepsExistingShapes = pkg.GetDeriveFromExisting() && pkg.GetPreserveHandWritten()
+
 	if len(existing) > 0 && pkg.GetDeriveFromExisting() && pkg.GetPreserveHandWritten() {
 		return generateDerived(*pkg, cfg, s, options, existing, report)
 	}
@@ -124,6 +130,10 @@ func generateAndReview(packageName string, cfg *config.Config, s *schema.Schema,
 
 	if err := generateForPackage(packageName, cfg, s, options.IncludeIntegrationTest); err != nil {
 		return err
+	}
+
+	if _, err := pruneUnreachableNewTypes(pkg.GetDestinationPath(), pkg, existing); err != nil {
+		return fmt.Errorf("package %s: dropping unreachable generated types: %w", packageName, err)
 	}
 
 	if _, err := pruneUnusedNewTypes(pkg.GetDestinationPath(), existing); err != nil {
@@ -258,6 +268,7 @@ func applyFieldAliases(s *schema.Schema, pkg *config.PackageConfig) (restore fun
 	s.Aliases = pkg
 	pkg.AutoFieldAliases = nil
 	pkg.ExistingFieldNames = nil
+	pkg.OwnTypes = nil
 
 	// A struct the package has keeps the names its fields decode under: an alias would change
 	// the code, which is what keeping hand-written code is for.
@@ -271,6 +282,8 @@ func applyFieldAliases(s *schema.Schema, pkg *config.PackageConfig) (restore fun
 		return func() { s.Aliases = nil }
 	}
 
+	pkg.OwnTypes = ownTypeNames(s, pkg)
+
 	if conflicts := s.DetectFieldConflicts(pkg); len(conflicts) > 0 {
 		pkg.AutoFieldAliases = conflicts
 
@@ -280,6 +293,50 @@ func applyFieldAliases(s *schema.Schema, pkg *config.PackageConfig) (restore fun
 	}
 
 	return func() { s.Aliases = nil }
+}
+
+// declaredMethodNames lists the names of the methods the sources declare.
+func declaredMethodNames(sources map[string][]byte) map[string]bool {
+	names := map[string]bool{}
+
+	for name, src := range sources {
+		f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv != nil {
+				names[fn.Name.Name] = true
+			}
+		}
+	}
+
+	return names
+}
+
+// ownTypeNames returns the GraphQL names of the types the package writes a struct for: the
+// types it expands, less those it leaves to another package (skip_type_create).
+func ownTypeNames(s *schema.Schema, pkg *config.PackageConfig) map[string]bool {
+	if s == nil || s.MutationType == nil {
+		return nil
+	}
+
+	defer quiet()()
+
+	expanded, err := schema.ExpandTypes(s, pkg)
+	if err != nil || expanded == nil {
+		// Not known, so every field is treated as before.
+		return nil
+	}
+
+	own := map[string]bool{}
+
+	for _, t := range *expanded {
+		own[t.Name] = true
+	}
+
+	return own
 }
 
 // existingFieldNames maps the name of each GraphQL type the existing code has a struct for

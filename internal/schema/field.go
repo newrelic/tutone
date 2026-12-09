@@ -17,6 +17,10 @@ type Field struct {
 	Type         TypeRef     `json:"type"`
 	Args         []Field     `json:"args,omitempty"`
 	DefaultValue interface{} `json:"defaultValue,omitempty"`
+
+	// IsDeprecated and DeprecationReason are set for a field the schema marks @deprecated.
+	IsDeprecated      bool   `json:"isDeprecated,omitempty"`
+	DeprecationReason string `json:"deprecationReason,omitempty"`
 }
 
 // GetDescription formats the description into a GoDoc comment.

@@ -94,6 +94,15 @@ type PackageConfig struct {
 	// omitempty. A field's own `pointer: false` wins. Defaults to true.
 	OptionalInputPointers *bool `yaml:"optional_input_pointers,omitempty"`
 
+	// OptionalScalarPointers makes a field of an input type that is a nullable boolean,
+	// number (Boolean, Int, Float, or a custom scalar the package creates as or overrides
+	// with a Go number) a pointer, and a nullable list of scalars a pointer to the slice, so
+	// that false, 0 and an empty list can be sent and an unset field is left out. A field's
+	// own `pointer: false` or `go_type` wins. When unset it is on only for a generation that
+	// keeps the shape of every field the package already has (KeepsExistingShapes), so only a
+	// field that is new gets the pointer, and off otherwise.
+	OptionalScalarPointers *bool `yaml:"optional_scalar_pointers,omitempty"`
+
 	// DeriveFromExisting makes a regeneration read the package's existing code and
 	// configure the generation so that hand edits survive it: field and argument
 	// shapes, types taken from other packages, names, and the hand-written code a
@@ -142,6 +151,26 @@ type PackageConfig struct {
 	// the generation, see FieldAlias. It is never read from the config file.
 	ExistingFieldNames map[string]map[string]bool `yaml:"-"`
 
+	// OwnTypes is set by a generation that looks for the fields that need an alias: the
+	// GraphQL names of the types the package writes a struct for. It is never read from the
+	// config file.
+	OwnTypes map[string]bool `yaml:"-"`
+
+	// KeepsExistingShapes is set by a generation of a package that derives from its existing
+	// code and keeps its hand-written code: the shape of every field the package already has
+	// is kept, whatever the generator would write for it now. What the generator newly writes
+	// can then take a shape the existing code does not have without changing the existing
+	// code, see OptionalScalarPointers. It is never read from the config file.
+	KeepsExistingShapes bool `yaml:"-"`
+
+	// ExistingMethods is set by a generation that reads the package's existing code: the names
+	// of the methods the package already has. A method that is not among them is new, and
+	// only a new method gets what a generation adds to the code of an operation that the
+	// existing code did not have (the notice that the schema deprecates it). It is nil when
+	// the existing code was not read, and then every method counts as new. It is never read
+	// from the config file.
+	ExistingMethods map[string]bool `yaml:"-"`
+
 	// KeptOperations is set by a regeneration that derives from the existing code: the
 	// operations the package already has, as "mutation:<field>" or "endpoint:<name>", whose
 	// types the schema does not have. Their code is kept as it is, and a failure to expand
@@ -153,6 +182,27 @@ type PackageConfig struct {
 // types are generated as pointers. It is on unless the package turns it off.
 func (c *PackageConfig) OptionalInputPointersEnabled() bool {
 	return c == nil || c.OptionalInputPointers == nil || *c.OptionalInputPointers
+}
+
+// HasExistingMethod reports whether the package's existing code has a method of the name.
+func (c *PackageConfig) HasExistingMethod(name string) bool {
+	return c != nil && c.ExistingMethods[name]
+}
+
+// OptionalScalarPointersEnabled reports whether nullable scalar fields and lists of scalars
+// of input types are generated as pointers. A package that sets optional_scalar_pointers
+// decides for itself; otherwise it is on when the generation keeps the shape of the fields
+// the package already has (KeepsExistingShapes), and off when it does not know that.
+func (c *PackageConfig) OptionalScalarPointersEnabled() bool {
+	if c == nil {
+		return false
+	}
+
+	if c.OptionalScalarPointers != nil {
+		return *c.OptionalScalarPointers
+	}
+
+	return c.KeepsExistingShapes
 }
 
 // GetFileName returns the stem for generated file names.
@@ -542,7 +592,20 @@ func (c *PackageConfig) FieldAlias(typeName, field string) string {
 // KeepsFieldName reports whether the existing code decodes the field of the type under its
 // own name, so that the generation does not choose an alias for it (see AutoFieldAliases).
 func (c *PackageConfig) KeepsFieldName(typeName, field string) bool {
-	return c != nil && c.ExistingFieldNames[typeName][field]
+	if c == nil {
+		return false
+	}
+
+	return c.ExistingFieldNames[typeName][field] || c.DecodedElsewhere(typeName)
+}
+
+// DecodedElsewhere reports whether a response of the GraphQL type is decoded into a struct
+// that this package does not write: the generation knows the types it writes (OwnTypes) and
+// the type is not one of them, as one that skip_type_create leaves to another package
+// (entities.DashboardEntityOutline) is not. That struct was written for the plain field
+// names, so a field of the type is never given an alias. Unknown when OwnTypes is not set.
+func (c *PackageConfig) DecodedElsewhere(typeName string) bool {
+	return c != nil && c.OwnTypes != nil && !c.OwnTypes[typeName]
 }
 
 type StructTags struct {
